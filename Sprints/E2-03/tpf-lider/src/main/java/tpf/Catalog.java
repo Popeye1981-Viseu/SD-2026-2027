@@ -193,13 +193,23 @@ public final class Catalog {
         EntradaCatalogo e = chunks.get(chunkId);
         if (e == null) return false;
 
-        boolean mudou = e.replicas.add(replica);
+        Estado estadoAnterior = e.estado;
+        boolean adicionada = e.replicas.add(replica);
+        boolean mudou = adicionada;
         if (e.estado == Estado.SELADO
                 && e.replicas.size() >= Wire.quorumDurabilidade(r, wMin)) {
             e.estado = Estado.DURAVEL;
             mudou = true;
         }
-        if (mudou) gravarAtomico();
+        if (mudou) {
+            try {
+                gravarAtomico();
+            } catch (IOException ex) {
+                if (adicionada) e.replicas.remove(replica);
+                e.estado = estadoAnterior;
+                throw ex;
+            }
+        }
         return true;
     }
 
@@ -299,7 +309,7 @@ public final class Catalog {
                 // Fallback documentado: nunca acontece em sistemas de ficheiros locais.
                 Files.move(temporario, ficheiro, StandardCopyOption.REPLACE_EXISTING);
             }
-            LogRegistos.sincronizarPasta(pasta);   // entrada de diretório durável
+            Fs.sincronizarPasta(pasta);            // entrada de diretório durável
         } finally {
             Files.deleteIfExists(temporario);
         }

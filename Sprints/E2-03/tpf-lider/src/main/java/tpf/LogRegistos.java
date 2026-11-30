@@ -355,34 +355,7 @@ public final class LogRegistos implements AutoCloseable {
             while (buf.hasRemaining()) ch.write(buf);
             ch.force(true);                  // dados + inode
         }
-        sincronizarPasta(pasta);              // entrada de diretório (best-effort)
-    }
-
-    /**
-     * Tenta forçar a entrada de diretório para o disco (`fsync` ao diretório),
-     * de forma a tornar durável a criação ou remoção de `reparacao.intent`.
-     *
-     * Best-effort por necessidade: em Linux/macOS `FileChannel.open(dir, READ)`
-     * seguido de `force(true)` faz exatamente isto; em Windows abrir um diretório
-     * como canal falha, e a durabilidade da entrada fica dependente do sistema de
-     * ficheiros (NTFS regista a criação praticamente de forma síncrona, mas não é
-     * uma garantia formal). Não abortamos o arranque por causa disto: a intenção
-     * continua a ser o melhor mecanismo disponível, e recusar arrancar por falta de
-     * suporte do SO seria pior do que a janela de risco que resta.
-     *
-     * @return true se a sincronização foi efetiva; false se a plataforma não a suporta.
-     */
-    static boolean sincronizarPasta(Path pasta) {
-        try (FileChannel dir = FileChannel.open(pasta, StandardOpenOption.READ)) {
-            dir.force(true);
-            return true;
-        } catch (IOException | UnsupportedOperationException | SecurityException e) {
-            System.err.println("AVISO: não foi possível sincronizar a entrada de diretório de "
-                    + pasta.toAbsolutePath() + " (" + e.getMessage() + ")."
-                    + " A durabilidade da criação/remoção de " + FICHEIRO_INTENCAO
-                    + " fica dependente do sistema de ficheiros.");
-            return false;
-        }
+        Fs.sincronizarPasta(pasta);           // entrada de diretório (best-effort)
     }
 
     /**
@@ -486,7 +459,7 @@ public final class LogRegistos implements AutoCloseable {
 
         // 4) Só depois de a evidência estar durável é que a intenção desaparece.
         Files.deleteIfExists(pasta.resolve(FICHEIRO_INTENCAO));
-        sincronizarPasta(pasta);         // a remoção também é uma alteração de diretório
+        Fs.sincronizarPasta(pasta);      // a remoção também é uma alteração de diretório
     }
 
     /**

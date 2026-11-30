@@ -1221,8 +1221,9 @@ a ordem e o hub processa a prova antes das subscrições. Se a prova falhar, o h
 fecha a ligação e as `SUB` nunca são aceites.
 
 Uma trama `STORE` com um chunk de 64 KiB em claro tem cerca de 87 KiB em Base64; o
-servidor Java-WebSocket é criado com um limite de 4 MiB por trama
-(`Draft_6455`), para não fragmentar mal os chunks.
+servidor Java-WebSocket é criado com um limite de 4 MiB para tramas recebidas
+(`Draft_6455`). Esse limite não restringe o `STORE` enviado pelo líder; o seu
+tamanho decorre de `tpf.chunkMax` e do padding configurado.
 
 ### 10.2. `PubSubHub`
 
@@ -1247,13 +1248,15 @@ Regras implementadas:
   `TOKEN_VALIDADE_MS`; a chave e o token só são aceites **depois** de uma `PROVA`
   válida, e nesse momento o token é consumido e `replicas.txt` é reescrito
   atomicamente;
-- um `OLA` de um `id` já registado com **outra** chave é recusado; com a mesma
-  chave, `OLA;<id>` (sem chave/token) é suficiente e o desafio-resposta continua a
-  ser obrigatório;
+- uma réplica registada só pode voltar a ligar com `OLA;<id>` (sem chave/token);
+  após a nova `PROVA` válida, a ligação autenticada mais recente substitui a sessão
+  anterior desse mesmo id;
 - uma réplica só pode subscrever `tpf-r-<o seu id>` e `tpf-ctl`, e só pode publicar
   em `tpf-lider`; qualquer outra subscrição/publicação desliga e regista `ERRO`;
 - `publish(topico, mensagem)` envia `PUB;<topico>;<mensagem>` apenas às ligações
-  autenticadas que subscreveram o tópico;
+  autenticadas que subscreveram o tópico e devolve quantas aceitaram o envio;
+  um `STORE` sem destinatário gera `ERRO`, liberta a reserva e volta a ser tentado
+  na ronda seguinte;
 - as mensagens `PUB;tpf-lider;...` são entregues ao líder **em processo**, com o
   `id` autenticado da ligação (nunca com o id escrito pelo cliente);
 - `/replica-remover` chama `removerReplica(id)`: remove a chave de `replicas.txt`,
@@ -1406,6 +1409,11 @@ Um `ACK` rejeitado **não** altera o catálogo nem as reservas. As cópias em
 réplicas `MORTA` continuam no catálogo neste sprint (a reconciliação que as
 repara/remove é o sprint seguinte).
 
+O estado das colocações e rondas existe apenas em memória. Após reiniciar o
+líder, o catálogo preserva as cópias confirmadas, mas colocações incompletas
+não são retomadas automaticamente neste sprint; a reconciliação fica para o
+próximo sprint.
+
 ### 10.7. Comandos Discord
 
 | Comando | Quem | Comportamento no E2-03 |
@@ -1528,27 +1536,31 @@ Fontes de threads no processo do líder:
 | Thread | O que faz |
 | --- | --- |
 | threads do JDA (eventos de comandos/mensagens) | `/registar`, `#arquivo`, `/rajada`, `/estado`, `/replica-token`, `/replica-remover` |
-| threads do Java-WebSocket (`onOpen`, `onMessage`, `onClose`, `onError`) | OLA/PROVA/SUB/PUB das réplicas; entrega de HB/ACK ao líder |
-| `tpf-agendador` (um `ScheduledExecutorService`) | selagem por tempo, `ACK_TIMEOUT_MS`, atualização periódica de estados, `/rajada` |
+| threads do Java-WebSocket (`onOpen`, `onMessage`, `onClose`, `onError`) | OLA/PROVA/SUB/PUB das réplicas; `PUB` apenas coloca HB/ACK na fila do líder |
+| `tpf-hub-lider` (um `ThreadPoolExecutor`, fila limitada a 1024) | processa HB/ACK e pode fazer I/O do catálogo sem bloquear callbacks WebSocket |
+| `tpf-agendador` (um `ScheduledExecutorService`) | selagem por tempo, `ACK_TIMEOUT_MS` e atualização periódica de estados |
+| `tpf-rajada` (um `ExecutorService`) | executa `/rajada`, sem bloquear o agendador |
 | main / shutdown hook | arranque, fecho limpo |
 
 Estruturas partilhadas e proteção:
 
 | Estrutura | Threads | Proteção |
 | --- | --- | --- |
-| `LeaderBot.chunkAberto`, `selagemAgendada`, `colocacoes` | JDA, agendador, hub (ACK) | métodos `synchronized` da instância (`registar`, `selarPorTempo`, `colocarChunk`, `receberAck`, `expirar`, `fechar`) |
-| `Catalog` (`chunks`, ficheiro `catalogo.txt`) | JDA (selagem), hub (ACK), agendador, `/estado` | todos os métodos `synchronized`; escrita atómica dentro do lock |
-| `ReplicaRegistry` (`replicas`, reservas) | hub (HB/auth), agendador, JDA (`/estado`), selagem | todos os métodos `synchronized`; `reserveAndChoose` faz escolha + reserva numa só secção |
+| `LeaderBot.chunkAberto`, `selagemAgendada`, `colocacoes` | JDA, agendador, `tpf-hub-lider` (ACK) | métodos `synchronized` da instância (`registar`, `selarPorTempo`, `colocarChunk`, `receberAck`, `expirar`, `fechar`); cada timeout conserva a identidade da colocação |
+| `Catalog` (`chunks`, ficheiro `catalogo.txt`) | JDA (selagem), `tpf-hub-lider` (ACK), `/estado` | todos os métodos `synchronized`; escrita atómica dentro do lock |
+| `ReplicaRegistry` (`replicas`, reservas) | `tpf-hub-lider` (HB/auth), agendador, JDA (`/estado`), selagem | todos os métodos `synchronized`; `reserveAndChoose` faz escolha + reserva numa só secção; transições escrevem eventos durante o lock |
 | `PubSubHub.replicas` / `tokens` | threads WebSocket, JDA (`/replica-token`, `/replica-remover`) | `synchronized` no hub (`replicas`) e no mapa `tokens`; a chave só é publicada depois de `replicas.txt` estar gravado |
 | `PubSubHub.subscricoes` | threads WebSocket, publicação do líder | `synchronized` no mapa; `publish` copia a lista de destinos e envia fora do lock |
+| fila de `tpf-hub-lider` | threads WebSocket (produtores), `tpf-hub-lider` (consumidor) | `ArrayBlockingQueue` limitada; em saturação a mensagem é rejeitada e registada como `ERRO` |
 | `Eventos` | todas | `synchronized` + `force(true)` por linha |
 | `LogRegistos` | JDA, agendador | métodos `synchronized` do próprio log |
 
 Ordem de locks: `LeaderBot` → `Catalog`/`ReplicaRegistry` → `Eventos`; o hub
-adquire `subscricoes` sem deter o lock do `LeaderBot`, e as callbacks do hub
-entram no `LeaderBot` sem deter `subscricoes`. Não há um caminho que adquira os
-locks pela ordem inversa, pelo que não há inversão cíclica. O `Placement` é
-stateless depois de construído e é chamado dentro do lock do registry.
+adquire `subscricoes` sem deter o lock do `LeaderBot`. A callback WebSocket nunca
+faz I/O do catálogo: enfileira a mensagem, que é processada por uma única thread
+e mantém a ordem de HB/ACK. Não há um caminho que adquira os locks pela ordem
+inversa, pelo que não há inversão cíclica. O `Placement` é stateless depois de
+construído e é chamado dentro do lock do registry.
 
 Custo consciente: o `LeaderBot` mantém o lock enquanto lê o `.bin`/`.hdr` de
 `selados/`, os converte para Base64 e publica os `STORE`. Isso serializa a

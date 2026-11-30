@@ -147,7 +147,7 @@ public final class Armazem {
                 // .bin válido mas .hdr em falta (crash entre os dois moves):
                 // completa o par, sem voltar a escrever o .bin.
                 escreverAtomico(ficheiroHdr, hdr);
-                sincronizarPasta();
+                Fs.sincronizarPasta(pasta);
                 eventos.registarEImprimir("STORE",
                         "chunkId=" + chunkId + " bytes=" + bin.length + " (faltava .hdr)");
                 return new Rececao(Resultado.OK, sha, "completado .hdr");
@@ -166,7 +166,7 @@ public final class Armazem {
             // grande e é o que os leitores procuram; um .hdr órfão é inofensivo.
             escreverAtomico(ficheiroHdr, hdr);
             escreverAtomico(ficheiroBin, bin);
-            sincronizarPasta();
+            Fs.sincronizarPasta(pasta);
 
             usados += bin.length;
             escritas++;
@@ -211,14 +211,6 @@ public final class Armazem {
             }
         } finally {
             Files.deleteIfExists(temporario);
-        }
-    }
-
-    private void sincronizarPasta() {
-        try (FileChannel ch = FileChannel.open(pasta, StandardOpenOption.READ)) {
-            ch.force(true);
-        } catch (IOException | UnsupportedOperationException ignorada) {
-            // best-effort, documentado no README
         }
     }
 

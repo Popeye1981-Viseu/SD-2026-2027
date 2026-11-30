@@ -83,12 +83,12 @@ public final class PubSubHub extends WebSocketServer {
     /** Estado de uma ligação ao hub. */
     public static final class Ligacao {
         final CanalLigacao canal;
-        Fase fase = Fase.NOVA;
-        String id;
+        volatile Fase fase = Fase.NOVA;
+        volatile String id;
         String nonceB64;
         String chavePendenteB64;
         String tokenPendente;
-        boolean fechada;
+        volatile boolean fechada;
         final Set<String> topicos = new HashSet<>();
 
         Ligacao(CanalLigacao canal) {
@@ -311,13 +311,10 @@ public final class PubSubHub extends WebSocketServer {
                 l.chavePendenteB64 = ola.chavePublicaB64();
                 l.tokenPendente = ola.token();
             } else {
-                // Réplica já registada: OLA;<id> basta; a chave não pode mudar.
-                if (chaveNova != null && !java.util.Arrays.equals(chaveNova, registada)) {
-                    recusar(l, "réplica " + id + " já registada com outra chave pública");
-                    return;
-                }
-                if (chaveNova == null && ola.token() != null) {
-                    recusar(l, "OLA de réplica registada com token mas sem chave pública");
+                // Réplica já registada: o formato de religação é estritamente OLA;<id>.
+                if (chaveNova != null || ola.token() != null) {
+                    recusar(l, "réplica registada " + id
+                            + " tem de voltar a ligar apenas com OLA;<id>");
                     return;
                 }
             }
@@ -392,18 +389,28 @@ public final class PubSubHub extends WebSocketServer {
                 tokens.remove(l.tokenPendente);
                 l.tokenPendente = null;
                 l.chavePendenteB64 = null;
-                l.fase = Fase.AUTENTICADA;
             }
-            registry.autenticada(l.id);
             registarEvento("REGISTO-REPLICA",
                     l.id + " registada em " + FICHEIRO_REPLICAS);
-        } else {
-            synchronized (this) {
-                l.fase = Fase.AUTENTICADA;
-                l.chavePendenteB64 = null;
-                l.tokenPendente = null;
-            }
-            registry.autenticada(l.id);
+        }
+        l.chavePendenteB64 = null;
+        l.tokenPendente = null;
+        ativarLigacao(l);
+        registry.autenticada(l.id);
+    }
+
+    /** A ligação autenticada mais recente substitui a sessão anterior do mesmo id. */
+    private void ativarLigacao(Ligacao nova) {
+        List<Ligacao> antigas;
+        synchronized (this) {
+            nova.fase = Fase.AUTENTICADA;
+            antigas = ligacoes.stream()
+                    .filter(l -> l != nova && l.fase == Fase.AUTENTICADA
+                            && nova.id.equals(l.id))
+                    .toList();
+        }
+        for (Ligacao antiga : antigas) {
+            fecharLigacao(antiga, "substituída por uma ligação mais recente");
         }
     }
 
@@ -649,7 +656,7 @@ public final class PubSubHub extends WebSocketServer {
             } catch (AtomicMoveNotSupportedException e) {
                 Files.move(temporario, ficheiroReplicas, StandardCopyOption.REPLACE_EXISTING);
             }
-            LogRegistos.sincronizarPasta(pasta);
+            Fs.sincronizarPasta(pasta);
         } finally {
             Files.deleteIfExists(temporario);
         }
@@ -702,7 +709,8 @@ public final class PubSubHub extends WebSocketServer {
 
         @Override
         public void enviar(String mensagem) {
-            if (conn.isOpen()) conn.send(mensagem);
+            if (!conn.isOpen()) throw new IllegalStateException("ligação WebSocket fechada");
+            conn.send(mensagem);
         }
 
         @Override
