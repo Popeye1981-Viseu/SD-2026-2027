@@ -220,6 +220,11 @@ uma `LinkedBlockingQueue`; não há escritas concorrentes no mesmo ficheiro. O
 `Armazem` atualiza `usados` e `escritas` dentro do mesmo lock, pelo que um `ACK`
 nunca observa um estado intermédio.
 
+As operações duráveis em ficheiros usam `Fs.sincronizarPasta`, um helper local
+deste projeto que tenta fazer `fsync` do diretório depois de renomeações
+atómicas; a operação é best-effort em sistemas de ficheiros que não suportam
+abrir diretórios como `FileChannel`.
+
 ## 7. Testes
 
 ```bash

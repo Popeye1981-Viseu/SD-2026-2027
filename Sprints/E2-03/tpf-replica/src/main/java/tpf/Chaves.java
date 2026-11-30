@@ -145,18 +145,10 @@ public final class Chaves {
             } catch (UnsupportedOperationException ignorada) {
                 // Windows: a proteção possível é a do diretório do utilizador.
             }
-            sincronizarPasta(pasta);
+            Fs.sincronizarPasta(pasta);
         } finally {
             Files.deleteIfExists(temporario);
         }
     }
 
-    /** fsync ao diretório, best-effort (ver README do líder, §5.2.6). */
-    private static void sincronizarPasta(Path pasta) {
-        try (FileChannel ch = FileChannel.open(pasta, StandardOpenOption.READ)) {
-            ch.force(true);
-        } catch (IOException | UnsupportedOperationException ignorada) {
-            // Sem suporte no SO: a operação continua, mas fica documentada.
-        }
-    }
 }

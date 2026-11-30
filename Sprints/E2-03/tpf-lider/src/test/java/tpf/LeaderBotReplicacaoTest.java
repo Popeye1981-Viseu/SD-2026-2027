@@ -43,6 +43,11 @@ class LeaderBotReplicacaoTest {
 
     private static Ambiente ambiente(Path pasta, int ackTimeoutMs, int maxRondas,
                                      List<String> replicas) throws Exception {
+        return ambiente(pasta, ackTimeoutMs, maxRondas, replicas, 1);
+    }
+
+    private static Ambiente ambiente(Path pasta, int ackTimeoutMs, int maxRondas,
+                                     List<String> replicas, int destinatarios) throws Exception {
         Eventos eventos = new Eventos(pasta);
         LogRegistos log = LogRegistos.abrir(pasta, eventos);
         Catalog catalogo = Catalog.vazio(pasta, 3, 2);
@@ -61,7 +66,10 @@ class LeaderBotReplicacaoTest {
         a.registry = registry;
         a.lider = LeaderBot.paraTestesComReplicas(eventos, log, chave(), pasta, 4096,
                 catalogo, registry,
-                (topico, mensagem) -> a.publicados.add(new String[]{topico, mensagem}),
+                (topico, mensagem) -> {
+                    a.publicados.add(new String[]{topico, mensagem});
+                    return destinatarios;
+                },
                 ackTimeoutMs, maxRondas, 3);
         return a;
     }
@@ -164,13 +172,11 @@ class LeaderBotReplicacaoTest {
         Set<String> todas = Set.of("a", "b", "c", "d");
         String quarta = todas.stream().filter(id -> !escolhidas.contains(id)).findFirst().orElseThrow();
 
-        // Uma réplica devolve hash errado; as outras duas confirmam.
+        // Duas confirmações chegam; a terceira fica atrasada até depois da ronda 2.
         a.lider.receberDoHub(escolhidas.get(0),
-                new Wire.Ack(escolhidas.get(0), chunkId, "f".repeat(64)).encode());
+                new Wire.Ack(escolhidas.get(0), chunkId, chunkId).encode());
         a.lider.receberDoHub(escolhidas.get(1),
                 new Wire.Ack(escolhidas.get(1), chunkId, chunkId).encode());
-        a.lider.receberDoHub(escolhidas.get(2),
-                new Wire.Ack(escolhidas.get(2), chunkId, chunkId).encode());
         assertEquals(Catalog.Estado.DURAVEL, a.catalogo.estado(chunkId));
         assertEquals(2, a.catalogo.copias(chunkId).size());
 
@@ -187,12 +193,77 @@ class LeaderBotReplicacaoTest {
         a.lider.receberDoHub(quarta, new Wire.Ack(quarta, chunkId, chunkId).encode());
         esperar("três cópias confirmadas",
                 () -> a.catalogo.copias(chunkId).size() == 3);
-        assertEquals(Set.of(escolhidas.get(1), escolhidas.get(2), quarta),
+        assertEquals(Set.of(escolhidas.get(0), escolhidas.get(1), quarta),
                 a.catalogo.copias(chunkId));
+        a.lider.receberDoHub(escolhidas.get(2),
+                new Wire.Ack(escolhidas.get(2), chunkId, chunkId).encode());
+        assertEquals(3, a.catalogo.copias(chunkId).size(),
+                "ACK tardio não pode aumentar cópias acima de R");
+        assertTrue(diarioAtualizado(pasta).contains("o chunk já tem 3 cópias"));
 
         String diario = diarioAtualizado(pasta);
         assertTrue(diario.contains("RONDA;" + chunkId + " 2"), diario);
 
+        a.lider.fechar();
+    }
+
+    @Test
+    void storeSemSubscritorRegistaErroLibertaReservaETentaNovaRonda(@TempDir Path pasta)
+            throws Exception {
+        Ambiente a = ambiente(pasta, 50, 2, List.of("a", "b", "c"), 0);
+
+        a.lider.registar("ana", "arquivo", "x".repeat(5_000));
+        String chunkId = chunkIdDeUmStore(a.publicados);
+        String diario = diarioAtualizado(pasta);
+        assertTrue(diario.contains(";ERRO;STORE " + chunkId + " -> "),
+                "STORE não entregue deve ser diagnosticado");
+        assertFalse(diario.contains(";STORE;" + chunkId + " -> "),
+                "STORE só deve ser registado quando existe destinatário");
+        assertTrue(a.registry.listar().stream().allMatch(r -> r.reservados() == 0));
+
+        esperar("segunda ronda após STORE sem subscritor",
+                () -> {
+                    try {
+                        return diarioAtualizado(pasta).contains(";RONDA;" + chunkId + " 2");
+                    } catch (Exception e) {
+                        throw new RuntimeException(e);
+                    }
+                });
+        esperar("fim das rondas sem cópias",
+                () -> {
+                    try {
+                        return diarioAtualizado(pasta).contains(";SUBREPLICADO;" + chunkId + " 0/3");
+                    } catch (Exception e) {
+                        throw new RuntimeException(e);
+                    }
+                });
+        a.lider.fechar();
+    }
+
+    @Test
+    void selarMesmoChunkEnquantoColocacaoAtivaNaoSubstituiOTimer(@TempDir Path pasta)
+            throws Exception {
+        Ambiente a = ambiente(pasta, 150, 3, List.of("a", "b", "c", "d"));
+
+        a.lider.registar("ana", "arquivo", "x".repeat(5_000));
+        String chunkId = chunkIdDeUmStore(a.publicados);
+        Path chunkPasta = pasta.resolve(Sealed.PASTA);
+        Sealed repetido = new Sealed(chunkId, null,
+                chunkPasta.resolve(chunkId + Sealed.EXT_BIN),
+                chunkPasta.resolve(chunkId + Sealed.EXT_HDR),
+                Files.size(chunkPasta.resolve(chunkId + Sealed.EXT_BIN)));
+
+        a.lider.colocarChunk(repetido);
+        assertEquals(3, idsDosStores(a.publicados, chunkId).size());
+        esperar("segunda ronda da colocação original",
+                () -> {
+                    try {
+                        return diarioAtualizado(pasta).contains(";RONDA;" + chunkId + " 2");
+                    } catch (Exception e) {
+                        throw new RuntimeException(e);
+                    }
+                });
+        assertEquals(4, idsDosStores(a.publicados, chunkId).size());
         a.lider.fechar();
     }
 

@@ -13,8 +13,11 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.regex.Pattern;
 
@@ -80,7 +83,7 @@ public final class LeaderBot extends ListenerAdapter {
     /** Publicação de uma mensagem num tópico (o hub real ou um fake de teste). */
     @FunctionalInterface
     interface Publicador {
-        void publicar(String topico, String mensagem);
+        int publicar(String topico, String mensagem);
     }
 
     // ------------------------------------------------------------------
@@ -95,6 +98,7 @@ public final class LeaderBot extends ListenerAdapter {
     private final ScheduledExecutorService agendador;
     // /rajada pode durar minutos; não pode bloquear selagem, ACK nem o monitor.
     private final ExecutorService rajadaExecutor;
+    private final ThreadPoolExecutor hubExecutor;
 
     private final Catalog catalogo;
     private final ReplicaRegistry replicas;
@@ -104,6 +108,7 @@ public final class LeaderBot extends ListenerAdapter {
     private final int fatorR;
 
     private volatile PubSubHub hub;
+    private volatile boolean fechado;
 
     // Chunk aberto e o temporizador de selagem. Ambos só são tocados dentro de
     // métodos synchronized nesta instância (o agendador entra pelo mesmo lock).
@@ -140,6 +145,12 @@ public final class LeaderBot extends ListenerAdapter {
             t.setDaemon(true);
             return t;
         });
+        this.hubExecutor = new ThreadPoolExecutor(1, 1, 0, TimeUnit.MILLISECONDS,
+                new ArrayBlockingQueue<>(1024), r -> {
+                    Thread t = new Thread(r, "tpf-hub-lider");
+                    t.setDaemon(true);
+                    return t;
+                }, new ThreadPoolExecutor.AbortPolicy());
     }
 
     /**
@@ -261,7 +272,7 @@ public final class LeaderBot extends ListenerAdapter {
         // 4. Hub de publish/subscribe (antes do Discord, para as réplicas poderem ligar-se)
         try {
             PubSubHub hub = new PubSubHub(Wire.PORTO, eventos, lider.replicas(), pastaDados,
-                    lider::receberDoHub);
+                    lider::enfileirarRececaoHub);
             lider.ligarHub(hub);
             hub.start();
             if (!hub.aguardarArranque(5_000)) {
@@ -507,8 +518,16 @@ public final class LeaderBot extends ListenerAdapter {
     }
 
     /** Entra no catálogo e arranca a primeira ronda de colocação. */
-    private synchronized void colocarChunk(Sealed selado) throws IOException {
+    synchronized void colocarChunk(Sealed selado) throws IOException {
+        if (catalogo.entrada(selado.chunkId()) == null) {
+            registarEvento("ERRO", "colocação ignorada: chunk " + selado.chunkId()
+                    + " não existe no catálogo");
+            return;
+        }
+        if (catalogo.copias(selado.chunkId()).size() >= fatorR
+                || colocacoes.containsKey(selado.chunkId())) return;
         Colocacao c = new Colocacao(selado.chunkId(), selado.tamanhoCifrado());
+        c.tentadas.addAll(catalogo.copias(selado.chunkId()));
         colocacoes.put(c.chunkId, c);
         colocarRonda(c);
     }
@@ -537,11 +556,6 @@ public final class LeaderBot extends ListenerAdapter {
             // Formato: SUBREPLICADO <chunkId> <n>/<R>
             registarEvento("SUBREPLICADO", c.chunkId + " " + previstas + "/" + fatorR);
         }
-        if (escolhidas.isEmpty()) {
-            concluir(c);
-            return;
-        }
-
         try {
             carregarBytes(c);
         } catch (IOException e) {
@@ -557,41 +571,40 @@ public final class LeaderBot extends ListenerAdapter {
             c.reservasPendentes.add(id);
             c.tentadas.add(id);
             c.storeEnviado.add(id);
-            registarEvento("STORE", c.chunkId + " -> " + id);
             try {
-                publicar(Wire.topicReplica(id), mensagem);
+                if (publicar(Wire.topicReplica(id), mensagem) <= 0) {
+                    libertarTentativa(c, id);
+                    registarEvento("ERRO", "STORE " + c.chunkId + " -> " + id
+                            + ": nenhuma ligação subscrita");
+                } else {
+                    registarEvento("STORE", c.chunkId + " -> " + id);
+                }
             } catch (RuntimeException e) {
+                libertarTentativa(c, id);
                 registarEvento("ERRO", "STORE " + c.chunkId + " -> " + id + ": " + e.getMessage());
             }
         }
 
-        if (c.reservasPendentes.isEmpty()) {
-            concluir(c);
-            return;
-        }
-
-        final String chunkId = c.chunkId;
         final int ronda = c.ronda;
-        agendador.schedule(() -> expirar(chunkId, ronda), ackTimeoutMs, TimeUnit.MILLISECONDS);
+        agendador.schedule(() -> expirar(c, ronda), ackTimeoutMs, TimeUnit.MILLISECONDS);
     }
 
     /** Fim de prazo de uma ronda: liberta reservas e tenta repor as cópias que faltam. */
-    private synchronized void expirar(String chunkId, int ronda) {
-        Colocacao c = colocacoes.get(chunkId);
-        if (c == null || c.ronda != ronda) return;            // ronda já ultrapassada
+    private synchronized void expirar(Colocacao c, int ronda) {
+        if (fechado || colocacoes.get(c.chunkId) != c || c.ronda != ronda) return;
 
         for (String id : new ArrayList<>(c.reservasPendentes)) {
             replicas.libertar(id, c.tamanho);
         }
         c.reservasPendentes.clear();
 
-        int copias = catalogo.copias(chunkId).size();
+        int copias = catalogo.copias(c.chunkId).size();
         if (copias >= fatorR) {
             concluir(c);
             return;
         }
         if (c.ronda >= maxRondas) {
-            registarEvento("SUBREPLICADO", chunkId + " " + copias + "/" + fatorR);
+            registarEvento("SUBREPLICADO", c.chunkId + " " + copias + "/" + fatorR);
             concluir(c);
             return;
         }
@@ -599,7 +612,7 @@ public final class LeaderBot extends ListenerAdapter {
         try {
             colocarRonda(c);
         } catch (RuntimeException e) {
-            registarEvento("ERRO", "ronda " + (c.ronda + 1) + " do chunk " + chunkId
+            registarEvento("ERRO", "ronda " + (c.ronda + 1) + " do chunk " + c.chunkId
                     + " falhou: " + e.getMessage());
             concluir(c);
         }
@@ -607,8 +620,20 @@ public final class LeaderBot extends ListenerAdapter {
 
     /** Liberta os bytes em Base64 quando a colocação termina (o catálogo guarda o resto). */
     private void concluir(Colocacao c) {
+        for (String id : new ArrayList<>(c.reservasPendentes)) {
+            replicas.libertar(id, c.tamanho);
+        }
+        c.reservasPendentes.clear();
         c.binB64 = null;
         c.hdrB64 = null;
+        colocacoes.remove(c.chunkId, c);
+    }
+
+    private void libertarTentativa(Colocacao c, String id) {
+        replicas.libertar(id, c.tamanho);
+        c.reservasPendentes.remove(id);
+        c.tentadas.remove(id);
+        c.storeEnviado.remove(id);
     }
 
     private void carregarBytes(Colocacao c) throws IOException {
@@ -619,14 +644,13 @@ public final class LeaderBot extends ListenerAdapter {
         c.hdrB64 = Base64.getEncoder().encodeToString(hdr);
     }
 
-    private void publicar(String topico, String mensagem) {
+    private int publicar(String topico, String mensagem) {
         Publicador p = publicador;
         if (p != null) {
-            p.publicar(topico, mensagem);
-            return;
+            return p.publicar(topico, mensagem);
         }
         PubSubHub h = hub;
-        if (h != null) h.publish(topico, mensagem);
+        return h == null ? 0 : h.publish(topico, mensagem);
     }
 
     /**
@@ -634,7 +658,8 @@ public final class LeaderBot extends ListenerAdapter {
      * tpf-lider, já com o id AUTENTICADO da ligação (não o id escrito na
      * mensagem). Só HB, ACK e INVENTARIO são esperados neste sprint.
      */
-    void receberDoHub(String idAutenticado, String mensagem) {
+    synchronized void receberDoHub(String idAutenticado, String mensagem) {
+        if (fechado) return;
         if (idAutenticado == null) return;
 
         // Uma mensagem em voo de uma ligação já revogada por /replica-remover
@@ -680,17 +705,19 @@ public final class LeaderBot extends ListenerAdapter {
         String motivo;
         Colocacao c = colocacoes.get(ack.chunkId());
 
-        if (!ack.chunkId().equals(ack.sha256())) {
+        if (!ack.chunkId().equalsIgnoreCase(ack.sha256())) {
             motivo = "hash " + abreviar(ack.sha256()) + " diferente do chunkId";
         } else if (!ack.id().equals(idLigacao)) {
             motivo = "id da mensagem (" + abreviar(ack.id())
                     + ") diferente do id autenticado da ligação (" + idLigacao + ")";
-        } else if (c == null) {
-            motivo = "chunk desconhecido (não houve STORE nesta execução)";
-        } else if (!c.storeEnviado.contains(idLigacao)) {
-            motivo = "a réplica não recebeu o STORE deste chunk";
         } else if (catalogo.copias(ack.chunkId()).contains(idLigacao)) {
             motivo = "cópia já confirmada";
+        } else if (catalogo.copias(ack.chunkId()).size() >= fatorR) {
+            motivo = "o chunk já tem " + fatorR + " cópias";
+        } else if (c == null) {
+            motivo = "não há colocação ativa para este chunk";
+        } else if (!c.storeEnviado.contains(idLigacao)) {
+            motivo = "a réplica não recebeu o STORE deste chunk";
         } else {
             motivo = null;
         }
@@ -702,10 +729,15 @@ public final class LeaderBot extends ListenerAdapter {
 
         boolean eraDuravel = catalogo.estado(ack.chunkId()) == Catalog.Estado.DURAVEL;
         try {
-            catalogo.confirmar(ack.chunkId(), idLigacao);
+            if (!catalogo.confirmar(ack.chunkId(), idLigacao)) {
+                registarEvento("ERRO", "ACK " + ack.chunkId() + " de " + idLigacao
+                        + " ignorado: chunk ausente do catálogo");
+                return;
+            }
         } catch (IOException e) {
             registarEvento("ERRO", "falha ao gravar o catálogo depois do ACK de "
                     + idLigacao + " para " + ack.chunkId() + ": " + e.getMessage());
+            return;
         }
 
         // A reserva passa a usados: o espaço livre não fica sobrestimado até ao
@@ -1083,8 +1115,11 @@ public final class LeaderBot extends ListenerAdapter {
 
     /** Fecho limpo: sela o chunk pendente, fecha hub, canais e o agendador. */
     synchronized void fechar() {
+        if (fechado) return;
+        fechado = true;
         // Primeiro impede novas rajadas: /rajada pode estar a dormir entre registos.
         rajadaExecutor.shutdownNow();
+        hubExecutor.shutdownNow();
 
         try {
             selarChunkAberto();               // não perder o chunk aberto num shutdown limpo
@@ -1114,6 +1149,25 @@ public final class LeaderBot extends ListenerAdapter {
             eventos.close();
         } catch (IOException ignorada) {
             // a terminar
+        }
+    }
+
+    private void enfileirarRececaoHub(String idAutenticado, String mensagem) {
+        if (fechado) return;
+        try {
+            hubExecutor.execute(() -> receberDoHub(idAutenticado, mensagem));
+        } catch (RejectedExecutionException e) {
+            try {
+                agendador.execute(() -> {
+                    if (!fechado) {
+                        registarEvento("ERRO", "fila de mensagens do hub cheia; mensagem de "
+                                + idAutenticado + " descartada");
+                    }
+                });
+            } catch (RejectedExecutionException fechadoDuranteEntrega) {
+                System.err.println("ERRO: fila de mensagens do hub cheia durante o fecho; "
+                        + "mensagem de " + idAutenticado + " descartada");
+            }
         }
     }
 

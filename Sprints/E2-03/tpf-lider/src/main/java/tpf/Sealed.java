@@ -54,7 +54,7 @@ public record Sealed(String chunkId, ChunkCrypto.Metadados meta, Path bin, Path 
                 + Base64.getEncoder().encodeToString(c.meta().nonce()) + "\n";
         escreverForcado(hdr, linhaHdr.getBytes(StandardCharsets.UTF_8));
 
-        LogRegistos.sincronizarPasta(pasta);   // entradas de diretório duráveis
+        Fs.sincronizarPasta(pasta);            // entradas de diretório duráveis
 
         return new Sealed(id, c.meta(), bin, hdr, c.textoCifrado().length);
     }

@@ -199,6 +199,32 @@ class PubSubHubTest {
     }
 
     @Test
+    void ligacaoAutenticadaMaisRecenteSubstituiSessaoAnterior(@TempDir Path pasta)
+            throws Exception {
+        Contexto c = contexto(pasta);
+        KeyPair par = par();
+        CanalFalso antigoCanal = new CanalFalso();
+        PubSubHub.Ligacao antiga = autenticar(c, "r1", par,
+                c.hub().gerarToken(), antigoCanal);
+        c.hub().processar(antiga, "SUB;tpf-r-r1");
+
+        CanalFalso novoCanal = new CanalFalso();
+        PubSubHub.Ligacao nova = c.hub().novaLigacao(novoCanal);
+        c.hub().processar(nova, "OLA;r1");
+        String nonce = novoCanal.ultimoDesafio().substring("DESAFIO;".length());
+        c.hub().processar(nova,
+                new Wire.Prova("r1", assinar(par, "r1", nonce)).encode());
+
+        assertEquals(PubSubHub.Fase.AUTENTICADA, nova.fase());
+        assertTrue(antigoCanal.fechada);
+        assertTrue(c.hub().subscritores("tpf-r-r1").isEmpty());
+
+        c.hub().processar(nova, "SUB;tpf-r-r1");
+        assertEquals(1, c.hub().subscritores("tpf-r-r1").size());
+        assertTrue(c.hub().subscritores("tpf-r-r1").contains(nova));
+    }
+
+    @Test
     void olaComIdRegistadoEChaveDiferenteEhRecusado(@TempDir Path pasta) throws Exception {
         Contexto c = contexto(pasta);
         KeyPair par = par();
@@ -209,6 +235,13 @@ class PubSubHubTest {
         c.hub().processar(l, new Wire.Ola("r1", publicaB64(par()), c.hub().gerarToken()).encode());
         assertTrue(canal.fechada);
         assertEquals(PubSubHub.Fase.NOVA, l.fase());
+
+        CanalFalso comChave = new CanalFalso();
+        PubSubHub.Ligacao comChaveLigacao = c.hub().novaLigacao(comChave);
+        c.hub().processar(comChaveLigacao,
+                new Wire.Ola("r1", publicaB64(par), null).encode());
+        assertTrue(comChave.fechada,
+                "reconexão registada deve usar estritamente OLA;<id>");
     }
 
     @Test
