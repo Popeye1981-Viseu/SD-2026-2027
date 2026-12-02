@@ -14,6 +14,7 @@ Os documentos são organizados por tema, sprint ou componente da unidade curricu
 |---|---|
 | `E2-01.pdf` | Resumo técnico do Sprint E2-01, Trabalho Prático - Configurações iniciais em discord e criação dos comandos. |
 | `E2-02.pdf` | Resumo técnico do Sprint E2-02, Trabalho Prático - Sprint E2-02 — Escrita local durável do líder. |
+| `E2-03.pdf` | Resumo técnico do Sprint E2-03, Trabalho Prático - Armazenamento cego, hub pub/sub, colocação replicada e catálogo |
 
 ## Critérios de organização
 
