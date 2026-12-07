@@ -237,8 +237,16 @@ public final class Catalog {
         if (chunkId == null || replica == null || replica.isEmpty()) return false;
         EntradaCatalogo e = chunks.get(chunkId);
         if (e == null || !e.replicas.remove(replica)) return false;
+
         mutacoes++;
-        gravarAtomico();
+        try {
+            gravarAtomico();
+        } catch (IOException ex) {
+            // O ficheiro não mudou: a memória também não pode mudar.
+            e.replicas.add(replica);
+            mutacoes--;
+            throw ex;
+        }
         return true;
     }
 
