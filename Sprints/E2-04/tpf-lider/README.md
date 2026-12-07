@@ -511,6 +511,11 @@ e exceder a quota.
 7. No fim do prazo: liberta reservas e nova ronda, excluindo as já tentadas, até R cópias ou
    `MAX_RONDAS` (3). As rondas continuam **mesmo depois de `DURAVEL`**, para repor as R
    cópias.
+8. O `INVENTARIO` espontâneo que cada réplica envia ao autenticar-se é **ignorado enquanto a
+   recuperação total decorre** (`LeaderBot.recuperandoTotal`), e `onInventario` nunca apaga
+   chunks quando o catálogo está vazio: nesse instante não há forma de distinguir “chunk
+   desconhecido” de “chunk ainda não recuperado”. Sem estas duas guardas, o inventário de uma
+   réplica que se liga durante a recuperação apagaria os dados que a recuperação ia ler.
 
 Casos limite: 2 réplicas dão `DURAVEL 2/3` (subreplicado); 1 réplica dá `SELADO 1/3` (o
 quórum é 2); sem réplicas, `SUBREPLICADO 0/3` e o chunk fica no catálogo com lista vazia. O

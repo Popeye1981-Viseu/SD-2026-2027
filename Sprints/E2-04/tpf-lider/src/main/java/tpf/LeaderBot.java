@@ -112,6 +112,7 @@ public final class LeaderBot extends ListenerAdapter {
 
     private volatile PubSubHub hub;
     private volatile boolean fechado;
+    private volatile boolean recuperandoTotal;   // E2-04: inibe INVENTARIO durante a recuperaçã
 
     // Chunk aberto e o temporizador de selagem. Ambos só são tocados dentro de
     // métodos synchronized nesta instância (o agendador entra pelo mesmo lock).
@@ -299,7 +300,23 @@ public final class LeaderBot extends ListenerAdapter {
         }
 
         LeaderBot lider = LeaderBot.paraProducao(eventos, log, masterKey, pastaDados, catalogo);
-        Runtime.getRuntime().addShutdownHook(new Thread(lider::fechar, "tpf-shutdown"));
+
+        // O fecho limpo corre numa thread daemon com prazo: se outra thread estiver
+        // a segurar o lock do LeaderBot, o hook desiste ao fim de 3 s e a JVM sai
+        // na mesma, em vez de ficar pendurada (o processo é que fica em falta).
+        Runtime.getRuntime().addShutdownHook(new Thread(() -> {
+            Thread limpeza = new Thread(lider::fechar, "tpf-fecho");
+            limpeza.setDaemon(true);
+            limpeza.start();
+            try {
+                limpeza.join(3_000);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+            if (limpeza.isAlive()) {
+                System.err.println("tpf: fecho limpo não terminou em 3 s; a sair à força");
+            }
+        }, "tpf-shutdown"));
 
         lider.registarEvento("ARRANQUE", "master.key validada (" + masterKey.length + " bytes)");
         lider.registarEvento("ARRANQUE", "registos.log recuperado: último LSN=" + log.ultimoLsn()
@@ -815,6 +832,13 @@ public final class LeaderBot extends ListenerAdapter {
                     if (!inv.replica().equals(idAutenticado)) {
                         registarEvento("ERRO", "INVENTARIO de " + idAutenticado
                                 + " com réplica de outra ligação (" + inv.replica() + ")");
+                        return;
+                    }
+                    if (recuperandoTotal) {
+                        // O inventário espontâneo chega antes de o catálogo estar
+                        // reconstruído; apagar agora destruiria o que vamos ler.
+                        registarEvento("INVENTARIO",
+                                idAutenticado + " ignorado durante a recuperação total");
                         return;
                     }
                     reconciliador.onInventario(idAutenticado, inv.chunkIds());
@@ -1334,12 +1358,12 @@ public final class LeaderBot extends ListenerAdapter {
     }
 
     /**
-     * Recuperação total no arranque: só com `master.key` e `replicas.txt`.
-     * Reconstrói `catalogo.txt` e `registos.log` a partir dos manifestos e
-     * inventários das réplicas, e garante que a versão seguinte do manifesto é
-     * superior à mais alta recuperada.
+     * Recuperação total no arranque. NÃO é synchronized: corre numa única thread,
+     * antes do Discord, e segurar o lock bloqueava receberDoHub — as respostas
+     * das réplicas ficavam em fila até o aRecolher já estar a false.
      */
-    synchronized void recuperarTudo() {
+    void recuperarTudo() {
+        recuperandoTotal = true;
         try {
             Recovery.Resumo resumo = recovery.recuperarTudo();
             registarEvento("ARRANQUE", "recuperação total: LSN " + resumo.lsnDe() + "-"
@@ -1351,6 +1375,8 @@ public final class LeaderBot extends ListenerAdapter {
             System.err.println("ERRO FATAL: recuperação total falhou: " + e.getMessage()
                     + " (o líder não pode arrancar com o catálogo em falta)");
             System.exit(1);
+        } finally {
+            recuperandoTotal = false;
         }
     }
 
