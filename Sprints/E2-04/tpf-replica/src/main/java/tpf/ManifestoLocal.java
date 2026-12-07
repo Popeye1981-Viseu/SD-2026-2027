@@ -18,9 +18,12 @@ import java.util.UUID;
  *   manifesto.bin   o texto cifrado (dados do MANIFESTO)
  *   manifesto.hdr   versao;chunkId;versaoChave;salt;nonce
  *
- * Só aceita versões superiores. A escrita é atómica (temporário + ATOMIC_MOVE),
- * primeiro o .bin e só depois o .hdr — um .bin novo com um .hdr velho nunca é
- * servido, porque o .hdr é o que declara a versão.
+ * Só aceita versões superiores. A escrita é atómica por ficheiro e o par é
+ * validado no arranque: se o SHA-256 do `.bin` não corresponder ao `chunkId`
+ * do `.hdr` (crash entre as duas escritas, ou adulteração), a versão volta a 0
+ * e a réplica aceita de novo o próximo manifesto — em vez de ficar presa a
+ * anunciar uma versão que não consegue servir.
+ *
  * A réplica nunca decifra o manifesto: guarda bytes e metadados públicos.
  */
 public final class ManifestoLocal {
@@ -42,15 +45,27 @@ public final class ManifestoLocal {
     public static ManifestoLocal carregar(Path pasta) throws IOException {
         ManifestoLocal m = new ManifestoLocal(pasta);
         Files.createDirectories(pasta);
-        if (!Files.exists(m.hdr)) return m;
+        if (!Files.exists(m.hdr) || !Files.exists(m.bin)) return m;   // sem par: versão 0
 
         String[] p = Files.readString(m.hdr, StandardCharsets.UTF_8).trim().split(";", -1);
-        if (p.length != 5) throw new IOException(FICHEIRO_HDR + ": esperava versao;chunkId;versaoChave;salt;nonce");
+        if (p.length != 5) {
+            throw new IOException(FICHEIRO_HDR + ": esperava versao;chunkId;versaoChave;salt;nonce");
+        }
+
+        long versao;
         try {
-            m.versao = Long.parseLong(p[0]);
+            versao = Long.parseLong(p[0]);
         } catch (NumberFormatException e) {
             throw new IOException(FICHEIRO_HDR + ": versão ilegível: " + p[0], e);
         }
+
+        // O par tem de descrever o mesmo manifesto. Se não descrever, não é
+        // servível: fica a versão 0 para que o próximo MANIFESTO seja aceite.
+        if (!Armazem.sha256Hex(Files.readAllBytes(m.bin)).equalsIgnoreCase(p[1])) {
+            return m;
+        }
+
+        m.versao = versao;
         return m;
     }
 
@@ -61,9 +76,15 @@ public final class ManifestoLocal {
         if (m == null || m.versao() <= versao) return false;
 
         escreverAtomico(bin, Base64.getDecoder().decode(m.dadosB64()));
+
         String linha = m.versao() + ";" + m.chunkId() + ";" + m.versaoChave() + ";"
                 + m.saltB64() + ";" + m.nonceB64() + "\n";
-        escreverAtomico(hdr, linha.getBytes(StandardCharsets.UTF_8));
+        try {
+            escreverAtomico(hdr, linha.getBytes(StandardCharsets.UTF_8));
+        } catch (IOException e) {
+            Files.deleteIfExists(bin);      // rollback: sem .hdr não há manifesto servível
+            throw e;
+        }
         Fs.sincronizarPasta(pasta);
 
         versao = m.versao();
@@ -78,7 +99,7 @@ public final class ManifestoLocal {
         if (p.length != 5) throw new IOException(FICHEIRO_HDR + ": cabeçalho inválido");
 
         byte[] dados = Files.readAllBytes(bin);
-        if (!ChunkCrypto.sha256Hex(dados).equalsIgnoreCase(p[1])) {
+        if (!Armazem.sha256Hex(dados).equalsIgnoreCase(p[1])) {
             throw new IOException(FICHEIRO_BIN + ": SHA-256 não corresponde ao chunkId guardado");
         }
         return new Wire.Manifesto((int) versao, p[1], Integer.parseInt(p[2]), p[3], p[4],

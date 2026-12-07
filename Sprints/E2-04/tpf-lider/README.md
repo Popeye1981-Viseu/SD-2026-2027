@@ -851,6 +851,66 @@ indicado: 1 com `/rajada 200 10` (o `ArquivoCheck` deteta a sobreposição de qu
 3); 2 e 6 afetam a cifra; 3 faz a réplica confirmar antes de gravar; 4 muda a contagem de
 cópias; 5 muda a escolha do manifesto.
 
+### 15.3. Pacote de evidência de cada ensaio
+
+Um ensaio só conta como executado quando existir a pasta com os artefactos e a saída do
+`ArquivoCheck`. Por ensaio, guardar:
+
+```
+ensaio-11a/
+├── config.txt          # linha de comandos completa (-Dtpf.*, quotas, R) e versão do Java
+├── lider/              # dados-lider/ (registos.log, catalogo.txt, eventos-lider.txt,
+│                       # manifesto.versao, desafios.txt, selados/) + cópia de master.key
+├── A/ B/ C/ D/         # cada pasta de réplica: dados-X/ + eventos-X.txt
+├── falhas.txt          # <replica>;<instante ISO-8601> por cada falha injetada
+├── console-lider.log   # stdout do líder
+├── console-A.log …     # stdout de cada réplica
+└── arquivocheck.txt    # saída completa da ferramenta (6 secções + veredicto)
+```
+
+Regra de fecho: o ensaio está concluído quando `arquivocheck.txt` existe **e** o seu código de
+saída está registado em `config.txt`. Código `0` significa, ao mesmo tempo, **0 registos
+duráveis perdidos** e **0 ocorrências de texto em claro**.
+
+Correspondência entre as células das tabelas 15.1/15.2 e a evidência:
+
+| Célula | Fonte |
+| --- | --- |
+| Escritas aceites durante a falha | nº de `REGISTO` em `eventos-lider.txt` entre `ESTADO … -> MORTA` e `… -> VIVA` |
+| Menor nº de cópias de um chunk | `ArquivoCheck` §2 (cópias **reais**); mínimo dos `SUBREPLICADO <chunk> n/R` |
+| Registos perdidos | `ArquivoCheck` §1: *nunca selados* + *selados sem `DURAVEL`* (a coluna dos duráveis é 0) |
+| Quem detetou, e quando | instante de `ESTADO`, `POSSE_FALHOU`, `INTEGRIDADE` ou `REGRESSO` |
+| Reposição automática? | `REPARACAO;<chunk>;<origem>;<destino>` seguido do `ACK` dessa cópia |
+| Tempo de convergência | do primeiro `SUBREPLICADO` ao último `ACK` de reparação |
+| Ocupação e desvio-padrão | `ArquivoCheck` §3 |
+| Chunks reparados / excesso removido | contagens de `REPARACAO` e de `REMOVIDO` na janela |
+
+Linux / macOS:
+
+```bash
+mkdir -p ensaio-11a && cd ensaio-11a
+java -jar tpf-lider.jar 2>&1 | tee console-lider.log
+(cd A && java -jar tpf-replica.jar A ws://localhost:8765 8388608 2>&1 | tee ../console-A.log)
+echo "A;$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> falhas.txt
+java -cp tpf-lider.jar tpf.ArquivoCheck lider A B C D falhas.txt | tee arquivocheck.txt
+```
+
+Windows (PowerShell):
+
+```powershell
+New-Item -ItemType Directory ensaio-11a | Out-Null; cd ensaio-11a
+java -jar tpf-lider.jar 2>&1 | Tee-Object console-lider.log
+cd A; java -jar ..\tpf-replica.jar A ws://localhost:8765 8388608 2>&1 | Tee-Object ..\console-A.log; cd ..
+"A;$((Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ'))" | Add-Content falhas.txt
+java -cp tpf-lider.jar tpf.ArquivoCheck lider A B C D falhas.txt | Tee-Object arquivocheck.txt
+$LASTEXITCODE | Add-Content config.txt
+```
+
+Suspender e retomar processos, para os ensaios 11(c) e Falha 4: em Linux/macOS `kill -STOP
+<pid>` / `kill -CONT <pid>`; em Windows não existe equivalente nativo — usar
+`pssuspend <pid>` e `pssuspend -r <pid>` (Sysinternals) e `taskkill /F /PID <pid>` para a
+falha definitiva.
+
 ## 16. Questões de reflexão
 
 1. **Porque é o catálogo, e não as réplicas, que torna os dados recuperáveis?** As réplicas

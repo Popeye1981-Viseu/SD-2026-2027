@@ -40,17 +40,11 @@ public final class Wire {
     public static final String TOPICO_CTL = "tpf-ctl";
 
     // E2-04 -----------------------------------------------------------------
-    /** Período do reconciliador. */
     public static final long RECONCILIACAO_MS = Long.parseLong(System.getProperty("tpf.reconciliacao", "5000"));
-    /** Período de publicação do manifesto; definido pelo grupo (ver README). */
     public static final long MANIFESTO_MS = Long.parseLong(System.getProperty("tpf.manifesto", "30000"));
-    /** Janela de recolha das respostas a MANIFESTO? na recuperação total. */
     public static final long ESPERA_MANIFESTO_MS = Long.parseLong(System.getProperty("tpf.esperaManifesto", "10000"));
-    /** Máximo de chunks reparados por ronda do reconciliador. */
     public static final int REPARACOES_POR_RONDA = Integer.parseInt(System.getProperty("tpf.reparacoes", "20"));
-    /** Desafios de posse pré-calculados por chunk. */
     public static final int DESAFIOS_POR_CHUNK = 8;
-    /** Janela (bytes) de cada desafio de posse. */
     public static final int DESAFIO_BYTES = 1024;
 
     private Wire() {}
@@ -102,6 +96,15 @@ public final class Wire {
         } catch (NumberFormatException e) {
             throw new FormatoInvalido("campo " + campo + " não é inteiro: " + valor);
         }
+    }
+
+    /** Não negativo e representável em {@code int} (para componentes {@code int} dos records). */
+    private static int inteiroNaoNegativoInt(String valor, String campo) throws FormatoInvalido {
+        long v = inteiroNaoNegativo(valor, campo);
+        if (v > Integer.MAX_VALUE) {
+            throw new FormatoInvalido("campo " + campo + " excede int: " + v);
+        }
+        return (int) v;
     }
 
     private static int inteiroPositivo(String valor, String campo) throws FormatoInvalido {
@@ -180,8 +183,15 @@ public final class Wire {
         }
     }
 
-    /** {@code HB;<id>;<usados>;<quota>;<versaoManifesto>} (E2-04 acrescenta a versão). */
+    /**
+     * {@code HB;<id>;<usados>;<quota>;<versaoManifesto>}.
+     *
+     * {@code versaoManifesto} é 0 quando a réplica ainda não tem manifesto: é o
+     * estado inicial legítimo, não uma versão inválida. O líder só publica
+     * versões >= 1.
+     */
     public record Hb(String id, long usados, long quota, int versaoManifesto) {
+
         public String encode() {
             return "HB;" + id + ";" + usados + ";" + quota + ";" + versaoManifesto;
         }
@@ -191,7 +201,7 @@ public final class Wire {
             return new Hb(obrigatorio(p[1], "id"),
                     inteiroNaoNegativo(p[2], "usados"),
                     inteiroNaoNegativo(p[3], "quota"),
-                    inteiroPositivo(p[4], "versaoManifesto"));
+                    inteiroNaoNegativoInt(p[4], "versaoManifesto"));
         }
     }
 
@@ -219,7 +229,6 @@ public final class Wire {
     // E2-04
     // ----------------------------------------------------------------------
 
-    /** {@code FETCH;<pedido>;<chunkId>} — líder -> tpf-r-<id>. */
     public record Fetch(String pedido, String chunkId) {
         public String encode() { return "FETCH;" + pedido + ";" + chunkId; }
 
@@ -229,7 +238,6 @@ public final class Wire {
         }
     }
 
-    /** {@code DATA;<replica>;<pedido>;<chunkId>;<versaoChave>;<salt>;<nonce>;<dados>}. */
     public record Data(String replica, String pedido, String chunkId, int versaoChave,
                        String saltB64, String nonceB64, String dadosB64) {
 
@@ -247,7 +255,6 @@ public final class Wire {
         }
     }
 
-    /** {@code DELETE;<chunkId>} — líder -> tpf-r-<id>. */
     public record Delete(String chunkId) {
         public String encode() { return "DELETE;" + chunkId; }
 
@@ -256,10 +263,6 @@ public final class Wire {
         }
     }
 
-    /**
-     * {@code MANIFESTO;<versao>;<chunkId>;<versaoChave>;<salt>;<nonce>;<dados>}.
-     * O chunkId é o SHA-256 do texto cifrado em {@code dados}.
-     */
     public record Manifesto(int versao, String chunkId, int versaoChave,
                             String saltB64, String nonceB64, String dadosB64) {
 
@@ -276,7 +279,6 @@ public final class Wire {
         }
     }
 
-    /** {@code MANIFESTO?;<pedido>} — difusão em tpf-ctl. */
     public record ManifestoPedido(String pedido) {
         public String encode() { return "MANIFESTO?;" + pedido; }
 
@@ -285,7 +287,6 @@ public final class Wire {
         }
     }
 
-    /** {@code INVENTARIO?;<pedido>} — dirigido a tpf-r-<id> ou difundido em tpf-ctl. */
     public record InventarioPedido(String pedido) {
         public String encode() { return "INVENTARIO?;" + pedido; }
 
@@ -294,7 +295,6 @@ public final class Wire {
         }
     }
 
-    /** {@code INVENTARIO;<replica>;<pedido>;<n>;<chunkId>,<chunkId>,...}. */
     public record Inventario(String replica, String pedido, List<String> chunkIds) {
 
         public String encode() {
@@ -306,7 +306,7 @@ public final class Wire {
             String[] p = partes(linha, "INVENTARIO", 4, 5);
             String replica = obrigatorio(p[1], "replica");
             String pedido = obrigatorio(p[2], "pedido");
-            int n = (int) inteiroNaoNegativo(p[3], "n");
+            int n = inteiroNaoNegativoInt(p[3], "n");
             String lista = p.length == 5 ? p[4] : "";
 
             List<String> ids = new ArrayList<>();
@@ -322,7 +322,6 @@ public final class Wire {
         }
     }
 
-    /** {@code POSSE?;<pedido>;<chunkId>;<inicio>;<comprimento>;<nonce>} — líder -> tpf-r-<id>. */
     public record PossePedido(String pedido, String chunkId, long inicio, int comprimento,
                               String nonceB64) {
 
@@ -339,7 +338,6 @@ public final class Wire {
         }
     }
 
-    /** {@code POSSE;<replica>;<pedido>;<sha256(nonce || bytes)>}. */
     public record Posse(String replica, String pedido, String sha256) {
         public String encode() { return "POSSE;" + replica + ";" + pedido + ";" + sha256; }
 
@@ -351,7 +349,7 @@ public final class Wire {
     }
 
     // ----------------------------------------------------------------------
-    // master.key (inalterado)
+    // master.key
     // ----------------------------------------------------------------------
 
     public static class MasterKeyException extends Exception {

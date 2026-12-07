@@ -5,8 +5,10 @@ import org.junit.jupiter.api.Test;
 import static org.junit.jupiter.api.Assertions.*;
 
 /**
- * Protocolo textual do E2-03: round-trip de todas as mensagens do sprint e
- * cálculo do quórum de durabilidade.
+ * Protocolo textual: round-trip das mensagens e quórum de durabilidade.
+ *
+ * E2-04: o HB passou a ter cinco campos. O último, {@code versaoManifesto}, é 0
+ * quando a réplica ainda não tem manifesto — estado inicial legítimo.
  */
 class WireMensagensTest {
 
@@ -24,7 +26,6 @@ class WireMensagensTest {
         assertFalse(seguinte.primeiroRegisto());
         assertEquals("OLA;r1", seguinte.encode());
 
-        // A chave sem token também é válida sintaticamente (o hub decide).
         assertEquals(new Wire.Ola("r1", "abc", null), Wire.Ola.decode("OLA;r1;abc"));
     }
 
@@ -45,7 +46,7 @@ class WireMensagensTest {
         Wire.Sub s = new Wire.Sub("tpf-r-r1");
         assertEquals(s, Wire.Sub.decode(s.encode()));
 
-        // A mensagem interna de PUB pode conter ';' (HB e ACK têm 4 campos).
+        // A mensagem interna de PUB pode conter ';' (HB tem 5 campos e ACK 4).
         Wire.Pub pub = new Wire.Pub("tpf-lider", "ACK;r1;abc;def");
         assertEquals("PUB;tpf-lider;ACK;r1;abc;def", pub.encode());
         assertEquals(pub, Wire.Pub.decode(pub.encode()));
@@ -53,8 +54,8 @@ class WireMensagensTest {
 
     @Test
     void hbAckEStoreFazemRoundTrip() throws Exception {
-        Wire.Hb hb = new Wire.Hb("r1", 1234, 8_388_608);
-        assertEquals("HB;r1;1234;8388608", hb.encode());
+        Wire.Hb hb = new Wire.Hb("r1", 1234, 8_388_608, 1);
+        assertEquals("HB;r1;1234;8388608;1", hb.encode());
         assertEquals(hb, Wire.Hb.decode(hb.encode()));
 
         Wire.Ack ack = new Wire.Ack("r1", "a".repeat(64), "a".repeat(64));
@@ -66,19 +67,32 @@ class WireMensagensTest {
     }
 
     @Test
+    void versaoZeroNoHeartbeatEhAceite() throws Exception {
+        // Uma réplica sem manifesto anuncia 0: é informativo, não é erro.
+        assertEquals(0, Wire.Hb.decode("HB;r1;0;1000;0").versaoManifesto());
+        assertEquals(0, new Wire.Hb("r1", 0, 1000, 0).versaoManifesto());
+        assertEquals("HB;r1;0;1000;0", new Wire.Hb("r1", 0, 1000, 0).encode());
+    }
+
+    @Test
     void mensagensComCamposEmFaltaOuTipoErradoSaoRejeitadas() {
-        assertThrows(Wire.FormatoInvalido.class, () -> Wire.Hb.decode("HB;r1;1"));
         assertThrows(Wire.FormatoInvalido.class, () -> Wire.Ack.decode("ACK;r1;x"));
         assertThrows(Wire.FormatoInvalido.class, () -> Wire.Store.decode("STORE;x;y"));
         assertThrows(Wire.FormatoInvalido.class, () -> Wire.Sub.decode("PUB;topico"));
         assertThrows(Wire.FormatoInvalido.class, () -> Wire.Prova.decode("PROVA;r1"));
-        assertThrows(Wire.FormatoInvalido.class, () -> Wire.Hb.decode("HB;r1;-1;2"));
-        assertThrows(Wire.FormatoInvalido.class, () -> Wire.Hb.decode("HB;r1;abc;2"));
+
+        // HB exige cinco campos.
+        assertThrows(Wire.FormatoInvalido.class, () -> Wire.Hb.decode("HB;r1;1"));
+        assertThrows(Wire.FormatoInvalido.class, () -> Wire.Hb.decode("HB;r1;1;2"));
+        assertThrows(Wire.FormatoInvalido.class, () -> Wire.Hb.decode("HB;r1;-1;2;1"));
+        assertThrows(Wire.FormatoInvalido.class, () -> Wire.Hb.decode("HB;r1;abc;2;1"));
+        // Versão negativa é inválida (0 é válida).
+        assertThrows(Wire.FormatoInvalido.class, () -> Wire.Hb.decode("HB;r1;1;2;-1"));
     }
 
     @Test
     void tipoDevolveOPrimeiroCampo() {
-        assertEquals("HB", Wire.tipo("HB;r1;1;2"));
+        assertEquals("HB", Wire.tipo("HB;r1;1;2;0"));
         assertEquals("OLA", Wire.tipo("OLA"));
         assertEquals("", Wire.tipo(""));
     }

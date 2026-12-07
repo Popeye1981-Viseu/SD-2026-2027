@@ -1,7 +1,8 @@
 package tpf;
 
 import java.io.IOException;
-import java.security.GeneralSecurityException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Base64;
 import java.util.Comparator;
@@ -10,7 +11,6 @@ import java.util.List;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.function.BiConsumer;
-import java.nio.file.Path;
 
 /**
  * Recuperação parcial e total (E2-04, partes 2 e 3).
@@ -18,6 +18,10 @@ import java.nio.file.Path;
  * A recuperação lê SEMPRE das réplicas: nunca de selados/ nem de registos.log.
  * O hash é verificado antes de decifrar, tanto nos chunks (ChunkCrypto.abrir)
  * como nos manifestos (Manifestos.abrir).
+ *
+ * A verificação é feita POR CÓPIA, dentro do ciclo de candidatas: uma réplica que
+ * devolva bytes adulterados gera INTEGRIDADE e passa-se à seguinte; uma que não
+ * responda gera Falha e passa-se à seguinte SEM INTEGRIDADE.
  */
 public final class Recovery {
 
@@ -31,6 +35,9 @@ public final class Recovery {
 
     public record Resumo(long lsnDe, long lsnAte, int nRegistos, long versaoManifesto,
                          int chunks, List<Falha> falhas) {}
+
+    /** Par cifrado+hdr de uma cópia já verificada, para a reparação poder reenviar. */
+    public record Cifrado(byte[] bin, byte[] hdr, String replica) {}
 
     private final Catalog catalogo;
     private final ReplicaRegistry replicas;
@@ -51,6 +58,16 @@ public final class Recovery {
     public Recovery(Catalog catalogo, ReplicaRegistry replicas, Pedidos pedidos,
                     Publicador publicador, byte[] chaveMestra, Eventos eventos,
                     LogRegistos log, long ackTimeoutMs, Path pastaDados) {
+        if (catalogo == null) throw new IllegalArgumentException("catálogo nulo");
+        if (replicas == null) throw new IllegalArgumentException("registo de réplicas nulo");
+        if (pedidos == null) throw new IllegalArgumentException("pedidos nulos");
+        if (publicador == null) throw new IllegalArgumentException("publicador nulo");
+        if (chaveMestra == null || chaveMestra.length != 32)
+            throw new IllegalArgumentException("a chave mestra tem de ter 32 bytes");
+        if (eventos == null) throw new IllegalArgumentException("eventos nulos");
+        if (pastaDados == null) throw new IllegalArgumentException("pasta nula");
+        if (ackTimeoutMs <= 0) throw new IllegalArgumentException("ackTimeoutMs tem de ser > 0");
+
         this.catalogo = catalogo;
         this.replicas = replicas;
         this.pedidos = pedidos;
@@ -125,11 +142,16 @@ public final class Recovery {
         }
         aRecolher = false;
 
+        // Cópia MUTÁVEL: List.copyOf devolve uma lista imutável e o sort rebentava.
         List<Wire.Manifesto> recebidos;
-        synchronized (manifestosRecebidos) { recebidos = List.copyOf(manifestosRecebidos); }
+        synchronized (manifestosRecebidos) { recebidos = new ArrayList<>(manifestosRecebidos); }
 
-        // 2. Escolher a versão mais alta que AUTENTICA (as antigas autenticam: são só velhas)
-        recebidos.sort(Comparator.comparingInt(Wire.Manifesto::versao).reversed());
+        // 2. Escolher a versão mais alta que AUTENTICA (as antigas autenticam: são só velhas).
+        //    A Falha 5 desliga a ordenação: aceita o primeiro manifesto que autentique.
+        if (!Falhas.ativa(5)) {
+            recebidos.sort(Comparator.comparingInt(Wire.Manifesto::versao).reversed());
+        }
+
         Catalog recuperado = null;
         long versao = 0;
         for (Wire.Manifesto m : recebidos) {
@@ -197,70 +219,103 @@ public final class Recovery {
         return pedirChunk(chunkId, null, new ArrayList<>());
     }
 
-    /** Texto CIFRADO do chunk, para a reparação poder reenviá-lo sem decifrar. */
-    public byte[] pedirChunkCifrado(String chunkId) {
-        Wire.Data d = pedirData(chunkId, null, new ArrayList<>());
-        return d == null ? null : Base64.getDecoder().decode(d.dadosB64());
-    }
+    /**
+     * Par cifrado+hdr de uma cópia VERIFICADA, para a reparação reenviar sem
+     * decifrar. Percorre as cópias por ordem de resposta e valida o hash do texto
+     * cifrado antes de a aceitar; uma cópia inválida regista INTEGRIDADE e
+     * passa-se à seguinte. Devolve null se nenhuma servir.
+     */
+    public Cifrado pedirCifrado(String chunkId) {
+        List<Falha> falhas = new ArrayList<>();
 
-    /** Cabeçalho público (.hdr) do chunk tal como a réplica o devolveu. */
-    public byte[] hdrDoChunk(String chunkId) {
-        Wire.Data d = pedirData(chunkId, null, new ArrayList<>());
-        if (d == null) return null;
-        String linha = d.versaoChave() + ";" + d.saltB64() + ";" + d.nonceB64() + "\n";
-        return linha.getBytes(java.nio.charset.StandardCharsets.UTF_8);
-    }
+        for (String id : candidatos(chunkId)) {
+            Wire.Data d = pedirDataDe(id, chunkId, falhas);
+            if (d == null) continue;
 
-    private byte[] pedirChunk(String chunkId, List<String> usadas, List<Falha> falhas) {
-        Wire.Data d = pedirData(chunkId, usadas, falhas);
-        if (d == null) return null;
-        try {
-            byte[] cifrado = Base64.getDecoder().decode(d.dadosB64());
-            ChunkCrypto.Metadados meta = new ChunkCrypto.Metadados(d.versaoChave(),
-                    Base64.getDecoder().decode(d.saltB64()),
-                    Base64.getDecoder().decode(d.nonceB64()));
-            byte[] claro = ChunkCrypto.abrir(chaveMestra, chunkId, meta, cifrado);
-            if (usadas != null) usadas.add(d.replica());
-            return claro;
-        } catch (ChunkCrypto.CifraException | IllegalArgumentException e) {
-            eventos.registar("INTEGRIDADE", chunkId + ";" + d.replica());
-            falhas.add(new Falha(chunkId, d.replica(), e.getMessage()));
-            return null;
+            byte[] cifrado;
+            try {
+                cifrado = Base64.getDecoder().decode(d.dadosB64());
+            } catch (IllegalArgumentException e) {
+                eventos.registar("INTEGRIDADE", chunkId + ";" + id);
+                continue;
+            }
+
+            if (!ChunkCrypto.sha256Hex(cifrado).equalsIgnoreCase(chunkId)) {
+                eventos.registar("INTEGRIDADE", chunkId + ";" + id);
+                continue;                                  // hash não confere: próxima cópia
+            }
+
+            byte[] hdr = (d.versaoChave() + ";" + d.saltB64() + ";" + d.nonceB64() + "\n")
+                    .getBytes(StandardCharsets.UTF_8);
+            return new Cifrado(cifrado, hdr, id);
         }
+        return null;
     }
 
-    private Wire.Data pedirData(String chunkId, List<String> usadas, List<Falha> falhas) {
+    /** Cópias do chunk em réplicas não mortas, por recência de heartbeat. */
+    private List<String> candidatos(String chunkId) {
         Set<String> mortas = new LinkedHashSet<>();
         for (ReplicaRegistry.ReplicaInfo info : replicas.listar()) {
             if (info.estado() == Estado.MORTA) mortas.add(info.id());
         }
-
         List<String> copias = new ArrayList<>(catalogo.copiasNaoMortas(chunkId, mortas));
-        // Ordenadas pela recência do último heartbeat: o melhor indicador de resposta.
         copias.sort(Comparator.comparingLong(id -> {
             ReplicaRegistry.ReplicaInfo info = replicas.info(id);
-            return info == null ? Long.MIN_VALUE : -info.ultimoHb();
+            return info == null ? Long.MAX_VALUE : -info.ultimoHb();
         }));
+        return copias;
+    }
 
-        for (String id : copias) {
-            String pedido = pedidos.novo(Pedidos.Tipo.DATA);
-            CompletableFuture<Wire.Data> espera = pedidos.esperarData(pedido);
-            if (publicar(Wire.topicReplica(id), new Wire.Fetch(pedido, chunkId).encode()) <= 0) {
-                pedidos.cancelar(pedido);
-                continue;
-            }
-            Wire.Data d = Pedidos.aguardar(espera, ackTimeoutMs);
+    /** Um único FETCH a uma réplica: só trata transporte, não valida conteúdo. */
+    private Wire.Data pedirDataDe(String replica, String chunkId, List<Falha> falhas) {
+        String pedido = pedidos.novo(Pedidos.Tipo.DATA);
+        CompletableFuture<Wire.Data> espera = pedidos.esperarData(pedido);
+
+        if (publicar(Wire.topicReplica(replica), new Wire.Fetch(pedido, chunkId).encode()) <= 0) {
             pedidos.cancelar(pedido);
+            falhas.add(new Falha(chunkId, replica, "sem ligação subscrita"));
+            return null;
+        }
 
-            if (d == null) {
-                falhas.add(new Falha(chunkId, id, "sem resposta"));
-                continue;
+        Wire.Data d = Pedidos.aguardar(espera, ackTimeoutMs);
+        pedidos.cancelar(pedido);
+
+        if (d == null) {                                  // timeout: NÃO é falha de integridade
+            falhas.add(new Falha(chunkId, replica, "sem resposta"));
+            return null;
+        }
+        if (!d.chunkId().equals(chunkId)) {
+            falhas.add(new Falha(chunkId, replica, "DATA de outro chunk"));
+            return null;
+        }
+        return d;
+    }
+
+    /**
+     * Texto em claro do chunk, tentando as cópias por ordem.
+     * Hash verificado ANTES de decifrar (ChunkCrypto.abrir); uma cópia inválida
+     * regista INTEGRIDADE e passa à seguinte.
+     */
+    private byte[] pedirChunk(String chunkId, List<String> usadas, List<Falha> falhas) {
+        for (String id : candidatos(chunkId)) {
+            Wire.Data d = pedirDataDe(id, chunkId, falhas);
+            if (d == null) continue;
+
+            try {
+                byte[] cifrado = Base64.getDecoder().decode(d.dadosB64());
+                ChunkCrypto.Metadados meta = new ChunkCrypto.Metadados(d.versaoChave(),
+                        Base64.getDecoder().decode(d.saltB64()),
+                        Base64.getDecoder().decode(d.nonceB64()));
+
+                byte[] claro = ChunkCrypto.abrir(chaveMestra, chunkId, meta, cifrado);
+                if (usadas != null) usadas.add(id);
+                return claro;
+
+            } catch (ChunkCrypto.CifraException | IllegalArgumentException e) {
+                eventos.registar("INTEGRIDADE", chunkId + ";" + id);
+                falhas.add(new Falha(chunkId, id, e.getMessage()));
+                // e continua para a cópia seguinte
             }
-            if (!d.chunkId().equals(chunkId)) {
-                falhas.add(new Falha(chunkId, id, "DATA de outro chunk"));
-                continue;
-            }
-            return d;
         }
         return null;
     }

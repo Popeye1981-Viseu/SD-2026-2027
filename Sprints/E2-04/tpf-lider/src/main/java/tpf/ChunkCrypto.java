@@ -10,18 +10,25 @@ import java.security.GeneralSecurityException;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.security.SecureRandom;
+import java.util.Arrays;
 import java.util.HexFormat;
 
 /**
- * Cifra e identificação de chunks (E2-02, objetivo 4).
+ * Cifra e identificação de chunks.
  *
- *   DEK   = HKDF-SHA256(MK, salt, info="tpf-chunk-v1")   (extrair + expandir 1 bloco)
- *   cifra = AES-256-GCM(texto com padding, nonce, tag 128 bits)
- *   aad   = "tpf-v1" || keyVersion (4 bytes) || salt || nonce
+ *   DEK     = HKDF-SHA256(MK, salt, info="tpf-chunk-v1")   (extrair + expandir 1 bloco)
+ *   cifra   = AES-256-GCM(texto com padding, nonce, tag 128 bits)
+ *   aad     = "tpf-v1" || keyVersion (4 bytes) || salt || nonce
  *   chunkId = SHA-256 hexadecimal do texto cifrado, INCLUINDO a tag
  *
  * `abrir` verifica por esta ordem: (1) hash contra o chunkId, (2) keyVersion,
  * (3) autenticação GCM. Qualquer falha lança CifraException.
+ *
+ * Falhas injetáveis:
+ *   2 (-Dtpf.falha=2) — o chunkId passa a ser o hash do CLARO; o nome do
+ *       ficheiro deixa de verificar o conteúdo e `abrir` falha sempre.
+ *   6 (-Dtpf.falha=6) — nonce fixo a zero; todos os `.hdr` passam a ter o mesmo
+ *       nonce, o que retira a garantia formal do GCM (reutilização de nonce).
  */
 public final class ChunkCrypto {
 
@@ -47,8 +54,8 @@ public final class ChunkCrypto {
 
     /**
      * Metadados públicos de um chunk (vão para o `.hdr`).
-     * `keyVersion` pode ser qualquer inteiro ≥ 1: aceitar versões desconhecidas aqui
-     * permite que `abrir` as rejeite com uma mensagem clara em vez de falhar no parse.
+     * `keyVersion` pode ser qualquer inteiro >= 1: aceitar versões desconhecidas
+     * aqui permite que `abrir` as rejeite com uma mensagem clara.
      */
     public record Metadados(int keyVersion, byte[] salt, byte[] nonce) {
         public Metadados {
@@ -77,6 +84,7 @@ public final class ChunkCrypto {
         byte[] nonce = new byte[NONCE_BYTES];
         RNG.nextBytes(salt);
         RNG.nextBytes(nonce);
+        if (Falhas.ativa(6)) Arrays.fill(nonce, (byte) 0);          // Falha 6
 
         try {
             byte[] dek = derivarChave(chaveMestra, salt);
@@ -86,7 +94,9 @@ public final class ChunkCrypto {
             c.updateAAD(aad(KEY_VERSION, salt, nonce));
             byte[] cifrado = c.doFinal(textoComPadding);
 
-            return new Cifrado(sha256Hex(cifrado), new Metadados(KEY_VERSION, salt, nonce), cifrado);
+            // Falha 2: o id passa a ser o hash do CLARO.
+            String id = Falhas.ativa(2) ? sha256Hex(textoComPadding) : sha256Hex(cifrado);
+            return new Cifrado(id, new Metadados(KEY_VERSION, salt, nonce), cifrado);
 
         } catch (GeneralSecurityException e) {
             throw new CifraException("falha ao cifrar o chunk: " + e.getMessage(), e);
@@ -106,8 +116,8 @@ public final class ChunkCrypto {
             throw new CifraException("texto cifrado demasiado curto para conter a tag GCM");
         }
 
-        // 1. O id é o SHA-256 do conteúdo cifrado (incluindo a tag): deteta alterações
-        //    antes de qualquer operação criptográfica.
+        // 1. O id é o SHA-256 do conteúdo cifrado (incluindo a tag): deteta
+        //    alterações antes de qualquer operação criptográfica.
         String calculado = sha256Hex(textoCifrado);
         if (chunkId == null || !calculado.equalsIgnoreCase(chunkId)) {
             throw new CifraException("chunkId não corresponde ao SHA-256 do conteúdo (esperado "

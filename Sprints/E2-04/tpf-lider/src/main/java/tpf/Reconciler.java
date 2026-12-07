@@ -31,9 +31,9 @@ import java.util.function.IntSupplier;
  *
  * A reparação usa `selados/` quando os bytes lá estão e, quando não estão,
  * pede-os por FETCH a uma réplica viva — sempre com o hash verificado antes de
- * serem reenviados. O STORE da reparação entra pelo caminho da E2-03
- * (LeaderBot.enviarReparacao), para que o ACK seja validado e a cópia passe a
- * constar do catálogo.
+ * serem reenviados (Recovery.pedirCifrado). O STORE da reparação entra pelo
+ * caminho da E2-03 (LeaderBot.enviarReparacao), para que o ACK seja validado e a
+ * cópia passe a constar do catálogo.
  *
  * Concorrência: o reconciliador corre numa thread própria e só toca em
  * estruturas sincronizadas (Catalog, ReplicaRegistry) e em Pedidos, cuja espera
@@ -204,10 +204,12 @@ public final class Reconciler {
 
     /**
      * Bytes do chunk: `selados/` se lá estiverem e o hash conferir; caso
-     * contrário FETCH a uma réplica viva (o Recovery já verifica o hash e a tag).
+     * contrário FETCH a uma réplica viva.
      *
-     * O `.hdr` é idêntico em todas as cópias (metadado público do chunk), por
-     * isso pedi-lo numa segunda chamada não compromete a coerência do par.
+     * O `Recovery.pedirCifrado` devolve o par bin+hdr de uma cópia já verificada
+     * (hash do texto cifrado conferido antes de a aceitar), numa única ida à rede
+     * — o `.hdr` vem na mesma resposta `DATA`, pelo que não há duas chamadas nem
+     * risco de o par vir de réplicas diferentes.
      */
     private Bytes bytesDoChunk(String chunkId) {
         Path pasta = pastaDados.resolve(Sealed.PASTA);
@@ -230,13 +232,11 @@ public final class Reconciler {
 
         if (recovery == null) return null;
 
-        byte[] cifrado = recovery.pedirChunkCifrado(chunkId);
-        if (cifrado == null) return null;
-        byte[] cabecalho = recovery.hdrDoChunk(chunkId);
-        if (cabecalho == null) return null;
+        Recovery.Cifrado par = recovery.pedirCifrado(chunkId);
+        if (par == null) return null;
 
-        return new Bytes("fetch", Base64.getEncoder().encodeToString(cifrado),
-                Base64.getEncoder().encodeToString(cabecalho));
+        return new Bytes("fetch", Base64.getEncoder().encodeToString(par.bin()),
+                Base64.getEncoder().encodeToString(par.hdr()));
     }
 
     // ------------------------------------------------------------------
@@ -414,7 +414,10 @@ public final class Reconciler {
     private Set<String> mortas() {
         Set<String> out = new HashSet<>();
         for (ReplicaRegistry.ReplicaInfo info : replicas.listar()) {
-            if (info.estado() == Estado.MORTA) out.add(info.id());
+            boolean morta = Falhas.ativa(4)
+                    ? info.estado() != Estado.VIVA          // Falha 4: SUSPEITA conta como perdida
+                    : info.estado() == Estado.MORTA;
+            if (morta) out.add(info.id());
         }
         return out;
     }

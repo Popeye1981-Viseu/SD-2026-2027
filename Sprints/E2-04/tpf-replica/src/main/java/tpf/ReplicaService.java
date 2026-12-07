@@ -32,17 +32,17 @@ import java.util.regex.Pattern;
  * A réplica guarda apenas bytes cifrados. Nunca recebe nem guarda a master key,
  * o catálogo em claro, o manifesto em claro ou registos em claro.
  *
- * E2-03: OLA/DESAFIO/PROVA, SUB, HB, INVENTARIO, STORE e ACK; backoff 1 s -> 30 s.
+ * Ciclo de vida:
+ *  - lê ou cria o par Ed25519 em dados-<id>/;
+ *  - liga-se ao hub e envia OLA (com chave e token no primeiro registo);
+ *  - responde ao DESAFIO com PROVA, subscreve tpf-r-<id> e tpf-ctl;
+ *  - publica INVENTARIO depois de cada ligação e HB a cada PERIODO_HB_MS;
+ *  - STORE: verifica quota e hash, grava .bin/.hdr atomicamente e só depois ACK;
+ *  - FETCH/DELETE/MANIFESTO/MANIFESTO?/INVENTARIO?/POSSE?: ver README;
+ *  - se a ligação cair, religa com backoff exponencial 1 s -> 30 s.
  *
- * E2-04:
- *  - FETCH  -> DATA (o .hdr é metadado público e passa a ser interpretado);
- *  - DELETE -> apaga .bin e .hdr, atualiza usados, regista REMOVIDO;
- *  - MANIFESTO -> guarda em manifesto.bin/manifesto.hdr só se a versão for superior;
- *  - MANIFESTO? / INVENTARIO? -> respondem com o que está guardado;
- *  - POSSE? -> SHA-256(nonce || bytes[inicio, inicio+comprimento)).
- *
- * Eventos em eventos-<id>.txt:
- *   ARRANQUE, LIGADO, DESLIGADO, RELIGAR <ms>, STORE, REMOVIDO, MANIFESTO, QUOTA, ERRO.
+ * Falha 3 (-Dtpf.falha=3): publica o ACK ANTES de gravar, para o ensaio em que a
+ * réplica é terminada logo a seguir (o líder fica com uma cópia que não existe).
  */
 public final class ReplicaService {
 
@@ -157,6 +157,11 @@ public final class ReplicaService {
                     + " usados=" + armazem.usados() + " chunks=" + armazem.inventario().size()
                     + " manifesto=v" + manifesto.versao());
 
+            if (Falhas.alguma()) {
+                eventos.registarEImprimir("FALHA",
+                        "Falha " + Falhas.ativa() + ": " + Falhas.descricao());
+            }
+
             if (par.criado() && token == null) {
                 System.err.println("AVISO: chaves novas e sem token. Se este id ainda não está em"
                         + " replicas.txt, o hub recusa o OLA. Gere um token com /replica-token.");
@@ -182,7 +187,6 @@ public final class ReplicaService {
 
     private void arrancar() {
         // Heartbeat periódico: só enquanto a ligação estiver aberta.
-        // Leva a versão do manifesto guardada (exigida pelo formato do E2-04).
         agendador.scheduleAtFixedRate(() -> {
             if (!ligado || parado) return;
             try {
@@ -224,9 +228,8 @@ public final class ReplicaService {
     }
 
     /**
-     * Backoff exponencial 1 s -> 30 s. Uma ligação bem-sucedida (onOpen) repõe o
-     * atraso em BACKOFF_MIN_MS. `reagendado` garante que onClose e onError não
-     * originam duas ligações em paralelo.
+     * Backoff exponencial 1 s -> 30 s. Uma ligação bem-sucedida repõe o atraso em
+     * BACKOFF_MIN_MS. `reagendado` evita duas ligações em paralelo.
      */
     private void programarReligacao() {
         if (parado) return;
@@ -336,8 +339,7 @@ public final class ReplicaService {
             enviar(Wire.sub(Wire.topicReplica(id)));
             enviar(Wire.sub(Wire.TOPICO_CTL));
 
-            // Inventário espontâneo (o <pedido> é local: o líder trata qualquer
-            // inventário como inventário, o pedido só serve para INVENTARIO?).
+            // Inventário espontâneo: o <pedido> é local (só serve para INVENTARIO?).
             enviar(Wire.pub(Wire.TOPICO_LIDER,
                     Wire.inventario(id, "esp-" + pedidosEspontaneos.incrementAndGet(),
                             armazem.inventario())));
@@ -399,8 +401,18 @@ public final class ReplicaService {
             return;
         }
 
+        // Falha 3: confirma ANTES de gravar (o operador termina a réplica a seguir,
+        // e o líder fica a acreditar numa cópia que não existe).
+        boolean ackAntes = Falhas.ativa(3);
+        if (ackAntes) {
+            enviar(Wire.pub(Wire.TOPICO_LIDER,
+                    Wire.ack(id, store.chunkId(), Armazem.sha256Hex(bin))));
+            eventos.registarEImprimir("ACK",
+                    "chunkId=" + store.chunkId() + " (antes de gravar)");
+        }
+
         Armazem.Rececao r = armazem.receber(store.chunkId(), hdr, bin);
-        if (r.resultado() == Armazem.Resultado.OK) {
+        if (!ackAntes && r.resultado() == Armazem.Resultado.OK) {
             // SÓ DEPOIS de os ficheiros estarem duráveis se publica o ACK.
             enviar(Wire.pub(Wire.TOPICO_LIDER, Wire.ack(id, store.chunkId(), r.sha256())));
         }
@@ -409,7 +421,6 @@ public final class ReplicaService {
     /**
      * FETCH: responde DATA com o texto cifrado e o cabeçalho público. Se o chunk
      * não existir, NÃO responde — o líder esgota o prazo e tenta outra réplica.
-     * A réplica não verifica nem corrige o conteúdo: isso é trabalho do líder.
      */
     private void tratarFetch(Wire.Fetch fetch) {
         try {
@@ -586,8 +597,7 @@ public final class ReplicaService {
 
     /**
      * Fila de saída com uma única thread: o JDK só permite um sendText pendente
-     * de cada vez e a ordem (PROVA, SUB, PUB) tem de ser preservada. A thread não
-     * pode ser a do Listener, para o join() não bloquear o seletor.
+     * de cada vez e a ordem (PROVA, SUB, PUB, ACK) tem de ser preservada.
      */
     private static final class SessaoEnvio {
         private final BlockingQueue<String> fila = new LinkedBlockingQueue<>();

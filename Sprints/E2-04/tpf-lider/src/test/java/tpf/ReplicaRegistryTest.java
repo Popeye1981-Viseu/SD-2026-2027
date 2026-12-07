@@ -20,8 +20,9 @@ import static org.junit.jupiter.api.Assertions.*;
 
 /**
  * Estado das réplicas, transições VIVA/SUSPEITA/MORTA e atomicidade de
- * reserveAndChoose (E2-03, objetivo 5 e critério "dois chunks ao mesmo tempo
- * não ultrapassam o espaço livre").
+ * reserveAndChoose.
+ *
+ * E2-04: o HB tem cinco campos (id, usados, quota, versaoManifesto).
  */
 class ReplicaRegistryTest {
 
@@ -37,7 +38,7 @@ class ReplicaRegistryTest {
         ReplicaRegistry reg = registo(pasta, eventos, relogio, 0);
 
         reg.autenticada("r1");
-        reg.onHeartbeat(new Wire.Hb("r1", 0, 100_000), 1_000);
+        reg.onHeartbeat(new Wire.Hb("r1", 0, 100_000, 1), 1_000);
         assertEquals(Estado.VIVA, reg.estado("r1"));
 
         reg.atualizarEstados(1_000 + Wire.SUSPEITA_MS - 1);
@@ -53,7 +54,7 @@ class ReplicaRegistryTest {
         assertEquals(Estado.MORTA, reg.estado("r1"), "5 heartbeats em falta => MORTA");
 
         // Um heartbeat faz regressar a VIVA (REGRESSO).
-        reg.onHeartbeat(new Wire.Hb("r1", 0, 100_000), 1_000 + Wire.MORTA_MS + 1);
+        reg.onHeartbeat(new Wire.Hb("r1", 0, 100_000, 1), 1_000 + Wire.MORTA_MS + 1);
         assertEquals(Estado.VIVA, reg.estado("r1"));
 
         String diario = Files.readString(pasta.resolve(LogRegistos.FICHEIRO_EVENTOS),
@@ -83,7 +84,7 @@ class ReplicaRegistryTest {
         // caber um de cada vez (100 - 60 = 40 < 60).
         ReplicaRegistry reg = registo(pasta, eventos, relogio, 0);
         reg.autenticada("r1");
-        reg.onHeartbeat(new Wire.Hb("r1", 0, 100), 1_000);
+        reg.onHeartbeat(new Wire.Hb("r1", 0, 100, 1), 1_000);
 
         ExecutorService pool = Executors.newFixedThreadPool(2);
         CountDownLatch partida = new CountDownLatch(1);
@@ -117,7 +118,7 @@ class ReplicaRegistryTest {
         AtomicLong relogio = new AtomicLong(1_000);
         ReplicaRegistry reg = registo(pasta, eventos, relogio, 0);
         reg.autenticada("r1");
-        reg.onHeartbeat(new Wire.Hb("r1", 10, 100), 1_000);
+        reg.onHeartbeat(new Wire.Hb("r1", 10, 100, 1), 1_000);
 
         assertEquals(List.of("r1"), reg.reserveAndChoose("c1", 40, 1, Set.of()));
         assertEquals(40, reg.info("r1").reservados());
@@ -135,7 +136,7 @@ class ReplicaRegistryTest {
         assertEquals(50, reg.info("r1").usados());
 
         // O HB seguinte corrige os usados com o valor real reportado.
-        reg.onHeartbeat(new Wire.Hb("r1", 45, 100), 1_001);
+        reg.onHeartbeat(new Wire.Hb("r1", 45, 100, 1), 1_001);
         assertEquals(45, reg.info("r1").usados());
     }
 
@@ -145,7 +146,7 @@ class ReplicaRegistryTest {
         AtomicLong relogio = new AtomicLong(1_000);
         ReplicaRegistry reg = registo(pasta, eventos, relogio, 0);
         reg.autenticada("r1");
-        reg.onHeartbeat(new Wire.Hb("r1", 0, 100), 1_000);
+        reg.onHeartbeat(new Wire.Hb("r1", 0, 100, 1), 1_000);
 
         reg.atualizarEstados(1_000 + Wire.SUSPEITA_MS);
         relogio.set(1_000 + Wire.SUSPEITA_MS);

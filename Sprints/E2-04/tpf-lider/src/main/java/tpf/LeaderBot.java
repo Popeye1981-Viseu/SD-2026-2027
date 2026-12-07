@@ -310,6 +310,11 @@ public final class LeaderBot extends ListenerAdapter {
                 + catalogo.contar(Catalog.Estado.DURAVEL) + " DURAVEL, "
                 + catalogo.subreplicados() + " subreplicados)");
 
+        if (Falhas.alguma()) {                                   // E2-04: falhas injetadas
+            lider.registarEvento("FALHA",
+                    "Falha " + Falhas.ativa() + ": " + Falhas.descricao());
+        }
+
         // 4. Hub de publish/subscribe (antes do Discord, para as réplicas poderem ligar-se)
         try {
             PubSubHub hub = new PubSubHub(Wire.PORTO, eventos, lider.replicas(), pastaDados,
