@@ -835,10 +835,9 @@ public final class LeaderBot extends ListenerAdapter {
                         return;
                     }
                     if (recuperandoTotal) {
-                        // O inventário espontâneo chega antes de o catálogo estar
-                        // reconstruído; apagar agora destruiria o que vamos ler.
-                        registarEvento("INVENTARIO",
-                                idAutenticado + " ignorado durante a recuperação total");
+                        // Não se aplica aqui: a recuperação correla pelo <pedido> e
+                        // aplica os inventários quando o catálogo já está reconstruído.
+                        recovery.onInventario(inv);
                         return;
                     }
                     reconciliador.onInventario(idAutenticado, inv.chunkIds());

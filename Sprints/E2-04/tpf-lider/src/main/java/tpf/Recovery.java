@@ -22,6 +22,10 @@ import java.util.function.BiConsumer;
  * A verificação é feita POR CÓPIA, dentro do ciclo de candidatas: uma réplica que
  * devolva bytes adulterados gera INTEGRIDADE e passa-se à seguinte; uma que não
  * responda gera Falha e passa-se à seguinte SEM INTEGRIDADE.
+ *
+ * Os pedidos difundidos em tpf-ctl (MANIFESTO? e INVENTARIO?) são REPUBLICADOS
+ * durante a janela de espera: no arranque do líder nenhuma réplica está ainda
+ * subscrita, porque a subscrição acontece depois da autenticação.
  */
 public final class Recovery {
 
@@ -55,6 +59,11 @@ public final class Recovery {
     private final List<Wire.Manifesto> manifestosRecebidos = new ArrayList<>();
     private volatile boolean aRecolher;
 
+    // Inventários correlacionados com o pedido que a recuperação emitiu.
+    private volatile String pedidoInventario;
+    private volatile boolean aRecolherInventario;
+    private final List<Wire.Inventario> inventariosRecebidos = new ArrayList<>();
+
     public Recovery(Catalog catalogo, ReplicaRegistry replicas, Pedidos pedidos,
                     Publicador publicador, byte[] chaveMestra, Eventos eventos,
                     LogRegistos log, long ackTimeoutMs, Path pastaDados) {
@@ -87,6 +96,19 @@ public final class Recovery {
     public void onManifesto(Wire.Manifesto m) {
         if (m == null || !aRecolher) return;
         synchronized (manifestosRecebidos) { manifestosRecebidos.add(m); }
+    }
+
+    /**
+     * Chamado pelo LeaderBot quando chega um INVENTARIO durante a recuperação total.
+     *
+     * Só retém os que ecoam o pedido emitido pela recuperação: os espontâneos
+     * (pedido esp-…) das réplicas que se vão ligando são descartados, para não
+     * apagarem o que ainda não está no catálogo reconstruído.
+     */
+    public void onInventario(Wire.Inventario inv) {
+        if (inv == null || !aRecolherInventario) return;
+        if (pedidoInventario == null || !inv.pedido().equals(pedidoInventario)) return;
+        synchronized (inventariosRecebidos) { inventariosRecebidos.add(inv); }
     }
 
     // ------------------------------------------------------------------
@@ -129,25 +151,22 @@ public final class Recovery {
     // ------------------------------------------------------------------
 
     public Resumo recuperarTudo() throws IOException {
-        String pedido = pedidos.novo(Pedidos.Tipo.INVENTARIO);
-
         // 1. Recolher manifestos.
-        //    O MANIFESTO? é REPUBLICADO durante a janela: quando o líder abre o hub
+        //    O MANIFESTO? é republicado durante a janela: quando o líder abre o hub
         //    nenhuma réplica está ainda subscrita em tpf-ctl (a subscrição acontece
-        //    depois da autenticação), pelo que uma única difusão imediata não
-        //    alcançaria ninguém.
+        //    depois da autenticação), pelo que uma única difusão não alcançaria ninguém.
         synchronized (manifestosRecebidos) { manifestosRecebidos.clear(); }
         aRecolher = true;
 
         String pedidoManifesto = "m-" + System.nanoTime();
-        long fim = System.currentTimeMillis() + Wire.ESPERA_MANIFESTO_MS;
-        int difusoes = 0;
+        long fimManifesto = System.currentTimeMillis() + Wire.ESPERA_MANIFESTO_MS;
+        int difusoesManifesto = 0;
         int alcancadas = 0;
 
-        while (System.currentTimeMillis() < fim) {
+        while (System.currentTimeMillis() < fimManifesto) {
             alcancadas += publicar(Wire.TOPICO_CTL,
                     new Wire.ManifestoPedido(pedidoManifesto).encode());
-            difusoes++;
+            difusoesManifesto++;
             try {
                 Thread.sleep(1_000);
             } catch (InterruptedException e) {
@@ -158,11 +177,10 @@ public final class Recovery {
         aRecolher = false;
 
         if (alcancadas == 0) {
-            eventos.registar("ERRO", "recuperação total: nenhuma réplica subscrita em "
-                    + Wire.TOPICO_CTL + " após " + difusoes + " difusões");
+            eventos.registar("ERRO", "recuperacao total: nenhuma replica subscrita em "
+                    + Wire.TOPICO_CTL + " apos " + difusoesManifesto + " difusoes");
         }
 
-        // Cópia MUTÁVEL: List.copyOf devolve uma lista imutável e o sort rebentava.
         List<Wire.Manifesto> recebidos;
         synchronized (manifestosRecebidos) { recebidos = new ArrayList<>(manifestosRecebidos); }
 
@@ -192,14 +210,39 @@ public final class Recovery {
 
         catalogo.substituirPor(recuperado);
 
-        // 3. Inventários para incorporar alterações posteriores ao manifesto
-        String pedidoInv = pedidos.novo(Pedidos.Tipo.INVENTARIO);
-        publicar(Wire.TOPICO_CTL, new Wire.InventarioPedido(pedidoInv).encode());
-        try {
-            Thread.sleep(ackTimeoutMs);
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
+        // 3. Inventários: incorporar alterações posteriores à versão do manifesto.
+        //    Republicado durante a janela, como o MANIFESTO?; a correlação é feita
+        //    pelo campo <pedido>, para não confundir com os inventários espontâneos.
+        pedidoInventario = "i-" + System.nanoTime();
+        synchronized (inventariosRecebidos) { inventariosRecebidos.clear(); }
+        aRecolherInventario = true;
+
+        long fimInventario = System.currentTimeMillis() + ackTimeoutMs;
+        int difusoesInventario = 0;
+        while (System.currentTimeMillis() < fimInventario) {
+            difusoesInventario += publicar(Wire.TOPICO_CTL,
+                    new Wire.InventarioPedido(pedidoInventario).encode());
+            try {
+                Thread.sleep(500);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                break;
+            }
         }
+        aRecolherInventario = false;
+
+        List<Wire.Inventario> recebidosInventario;
+        synchronized (inventariosRecebidos) {
+            recebidosInventario = List.copyOf(inventariosRecebidos);
+        }
+
+        for (Wire.Inventario inv : recebidosInventario) {
+            if (aplicarInventario != null) {
+                aplicarInventario.accept(inv.replica(), inv.chunkIds());
+            }
+        }
+        eventos.registar("INVENTARIO", recebidosInventario.size() + " inventários aplicados ("
+                + difusoesInventario + " difusões)");
 
         // 4. Obter todos os chunks e reconstruir o log
         List<Registo> registos = new ArrayList<>();
