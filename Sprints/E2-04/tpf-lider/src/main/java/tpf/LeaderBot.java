@@ -39,34 +39,37 @@ import net.dv8tion.jda.api.utils.MarkdownSanitizer;
 /**
  * Líder do arquivo distribuído (TPF).
  *
- * E2-02: caminho de escrita local durável (LSN, log com fsync, chunk selado
- * e cifrado).
+ * E2-02: caminho de escrita local durável (LSN, log com fsync, chunk selado e cifrado).
  *
- * E2-03: depois de selar e gravar o chunk em `selados/`, o líder insere-o no
- * catálogo como SELADO, escolhe R réplicas por rendezvous hashing ponderado
- * pelo espaço livre (com reserva atómica), publica STORE nos tópicos
- * privados e espera pelos ACK. Um ACK só conta se o hash for o chunkId, o id
- * da mensagem for o id AUTENTICADO da ligação e essa réplica tiver recebido o
- * STORE desse chunk. O chunk passa a DURAVEL quando os ACK válidos atingem
- * max(W_MIN, ⌊R/2⌋+1). Ao fim de ACK_TIMEOUT_MS há nova ronda, excluindo as
- * réplicas já tentadas, até R cópias ou MAX_RONDAS.
+ * E2-03: depois de selar e gravar o chunk em `selados/`, o líder insere-o no catálogo
+ * como SELADO, escolhe R réplicas por rendezvous hashing ponderado pelo espaço livre
+ * (com reserva atómica), publica STORE nos tópicos privados e espera pelos ACK. Um ACK
+ * só conta se o hash for o chunkId, o id da mensagem for o id AUTENTICADO da ligação e
+ * essa réplica tiver recebido o STORE desse chunk. O chunk passa a DURAVEL quando os ACK
+ * válidos atingem max(W_MIN, ⌊R/2⌋+1). Ao fim de ACK_TIMEOUT_MS há nova ronda,
+ * excluindo as réplicas já tentadas, até R cópias ou MAX_RONDAS.
  *
- * Fluxo de um registo (único para /registar, #arquivo e /rajada), com DUAS
- * fases e semânticas de erro DIFERENTES:
+ * E2-04: acrescenta a manutenção e a recuperação.
+ *  - Reconciler: repõe cópias em falta, remove o excesso, desafia a posse e publica o
+ *    manifesto cifrado.
+ *  - Recovery: `/recuperar <de> <ate>` lê os chunks das réplicas (nunca de `selados/`
+ *    nem de `registos.log`) e `recuperarTudo()` reconstrói catálogo e log a partir dos
+ *    manifestos e inventários, quando o líder só tem `master.key` e `replicas.txt`.
+ *  - `/config r` altera R em execução; o reconciliador converge.
+ *
+ * Fluxo de um registo (único para /registar, #arquivo e /rajada), com DUAS fases e
+ * semânticas de erro DIFERENTES:
  *
  *   FASE 1 — log (fonte de verdade): LSN + linha em registos.log com fsync.
  *            Se falhar, NADA foi gravado e o utilizador é informado; repetir é seguro.
  *
  *   FASE 2 — chunk (artefacto derivado): entra no chunk aberto, que pode selar.
- *            Se falhar, o registo CONTINUA durável e o LSN é definitivo: a resposta
- *            ao utilizador é o sucesso, e a falha só fica em eventos-lider.txt como
- *            ERRO, com o chunk aberto abandonado (reconstruível a partir do log).
+ *            Se falhar, o registo CONTINUA durável e o LSN é definitivo: a resposta ao
+ *            utilizador é o sucesso, e a falha só fica em eventos-lider.txt como ERRO.
  *
- * Só a IOException da fase 1 chega ao chamador. É isso que impede o duplicado:
- * o utilizador nunca é convidado a repetir um registo que já está no log.
+ * Só a IOException da fase 1 chega ao chamador. É isso que impede o duplicado.
  *
- * Texto: `isBlank()` VALIDA e `trim()` MUTA. Só se apara o que é token (ex.: o id
- * de /replica-remover); o texto de /registar é guardado exatamente como submetido.
+ * Texto: `isBlank()` VALIDA e `trim()` MUTA. Só se apara o que é token.
  */
 public final class LeaderBot extends ListenerAdapter {
 
@@ -96,7 +99,7 @@ public final class LeaderBot extends ListenerAdapter {
     private final Path pastaDados;
     private final long limiteChunk;        // bytes em claro que provocam a selagem
     private final ScheduledExecutorService agendador;
-    // /rajada pode durar minutos; não pode bloquear selagem, ACK nem o monitor.
+    // /rajada pode durar minutos; também serve os pedidos lentos (/recuperar).
     private final ExecutorService rajadaExecutor;
     private final ThreadPoolExecutor hubExecutor;
 
@@ -105,7 +108,7 @@ public final class LeaderBot extends ListenerAdapter {
     private final Publicador publicador;   // null => usa o hub, se estiver ligado
     private final long ackTimeoutMs;
     private final int maxRondas;
-    private final int fatorR;
+    private volatile int fatorR;           // mutável: /config r
 
     private volatile PubSubHub hub;
     private volatile boolean fechado;
@@ -117,6 +120,13 @@ public final class LeaderBot extends ListenerAdapter {
 
     // Estado das colocações em curso, por chunkId. Protegido pelo lock da instância.
     private final Map<String, Colocacao> colocacoes = new HashMap<>();
+
+    // E2-04: componentes da manutenção e da recuperação.
+    private final Pedidos pedidos;
+    private final Manifestos manifestos;
+    private final Desafios desafios;
+    private final Recovery recovery;
+    private final Reconciler reconciliador;
 
     private LeaderBot(Eventos eventos, LogRegistos log, byte[] chaveMestra, Path pastaDados,
                       long limiteChunk, Catalog catalogo, ReplicaRegistry replicas,
@@ -147,23 +157,50 @@ public final class LeaderBot extends ListenerAdapter {
         });
         this.hubExecutor = new ThreadPoolExecutor(1, 1, 0, TimeUnit.MILLISECONDS,
                 new ArrayBlockingQueue<>(1024), r -> {
-                    Thread t = new Thread(r, "tpf-hub-lider");
-                    t.setDaemon(true);
-                    return t;
-                }, new ThreadPoolExecutor.AbortPolicy());
+            Thread t = new Thread(r, "tpf-hub-lider");
+            t.setDaemon(true);
+            return t;
+        }, new ThreadPoolExecutor.AbortPolicy());
+
+        // Construção dos componentes do E2-04 em locais e atribuição única aos
+        // campos finais: um throw a meio não deixa campos parcialmente atribuídos.
+        final Pedidos pedidosNovos;
+        final Manifestos manifestosNovos;
+        final Desafios desafiosNovos;
+        final Recovery recoveryNova;
+        final Reconciler reconciliadorNovo;
+        try {
+            pedidosNovos = new Pedidos();
+            manifestosNovos = Manifestos.carregar(pastaDados);
+            desafiosNovos = Desafios.carregar(pastaDados);
+            recoveryNova = new Recovery(catalogo, replicas, pedidosNovos, this::publicar,
+                    chaveMestra, eventos, log, ackTimeoutMs, pastaDados);
+            reconciliadorNovo = new Reconciler(catalogo, replicas, recoveryNova, pedidosNovos,
+                    manifestosNovos, desafiosNovos, pastaDados, chaveMestra, eventos,
+                    this::publicar, this::enviarReparacao, () -> this.fatorR, ackTimeoutMs);
+            recoveryNova.setAplicarInventario(reconciliadorNovo::onInventario);
+        } catch (IOException e) {
+            throw new IllegalStateException("falha ao carregar os ficheiros do E2-04 ("
+                    + pastaDados.toAbsolutePath() + "): " + e.getMessage(), e);
+        }
+
+        this.pedidos = pedidosNovos;
+        this.manifestos = manifestosNovos;
+        this.desafios = desafiosNovos;
+        this.recovery = recoveryNova;
+        this.reconciliador = reconciliadorNovo;
     }
 
     /**
      * Instância com dependências injetadas, para testes que não precisam de Discord:
-     * não arranca JDA nem regista comandos. Reservado a testes (mesmo padrão de
-     * {@link LogRegistos#paraTestes}).
+     * não arranca JDA nem regista comandos. Reservado a testes.
      */
     static LeaderBot paraTestes(Eventos eventos, LogRegistos log, byte[] chaveMestra, Path pastaDados) {
         return paraTestes(eventos, log, chaveMestra, pastaDados, Wire.CHUNK_MAX_BYTES);
     }
 
     /**
-     * Como acima, mas com o limite de chunk injectado. Existe porque
+     * Como acima, mas com o limite de chunk injetado. Existe porque
      * `Wire.CHUNK_MAX_BYTES` é `static final` e é lido uma única vez por JVM: sem este
      * parâmetro, um teste não consegue provocar vários chunks sem dormir por megabytes.
      */
@@ -191,7 +228,7 @@ public final class LeaderBot extends ListenerAdapter {
                 Wire.ACK_TIMEOUT_MS, Wire.MAX_RONDAS, Wire.R);
     }
 
-    /** Liga o hub ao líder. A partir daqui, STORE/ACK passam a usar a rede. */
+    /** Liga o hub ao líder. A partir daqui, STORE/ACK/FETCH/POSSE passam a usar a rede. */
     void ligarHub(PubSubHub hub) {
         this.hub = hub;
     }
@@ -247,7 +284,11 @@ public final class LeaderBot extends ListenerAdapter {
             return;
         }
 
-        // 3. Catálogo (fail-fast: um catálogo ilegível não pode ser adivinhado)
+        // 3. Catálogo (fail-fast: um catálogo ilegível não pode ser adivinhado).
+        //    A ausência do ficheiro é legítima e pode significar recuperação total.
+        boolean recuperacaoTotal = !Files.exists(pastaDados.resolve(Catalog.FICHEIRO))
+                && Files.exists(pastaDados.resolve(PubSubHub.FICHEIRO_REPLICAS));
+
         Catalog catalogo;
         try {
             catalogo = Catalog.carregar(pastaDados);
@@ -288,6 +329,18 @@ public final class LeaderBot extends ListenerAdapter {
             return;
         }
         lider.iniciarMonitorDeReplicas();
+
+        // 4a. Recuperação total: master.key e replicas.txt existem mas o catálogo
+        //     desapareceu. Tem de correr ANTES do Discord e COM o hub já à escuta,
+        //     porque depende dos manifestos e inventários das réplicas.
+        if (recuperacaoTotal) {
+            lider.registarEvento("ARRANQUE",
+                    "catalogo.txt ausente: a recuperar a partir dos manifestos das réplicas");
+            lider.recuperarTudo();
+        }
+
+        // 4b. Manutenção periódica da replicação.
+        lider.iniciarReconciliacao();
 
         // 5. Discord (só com chave, log, catálogo e hub válidos)
         JDA jda = JDABuilder.createDefault(token)
@@ -333,7 +386,7 @@ public final class LeaderBot extends ListenerAdapter {
                 Commands.slash("registar", "Regista um texto no arquivo")
                         .addOption(OptionType.STRING, "texto", "Texto a registar", true),
 
-                Commands.slash("estado", "Mostra o estado das réplicas e o número de chunks subreplicados"),
+                Commands.slash("estado", "Mostra o estado das réplicas, do catálogo e do manifesto"),
 
                 Commands.slash("config", "Altera a configuração do arquivo (admin-arquivo)")
                         .addSubcommands(new SubcommandData("r", "Altera o fator de replicação R")
@@ -360,7 +413,6 @@ public final class LeaderBot extends ListenerAdapter {
     /**
      * FASE 1 (log) + FASE 2 (chunk), sob o mesmo lock.
      *
-     * Contrato de erro, e é isto que evita duplicados:
      *  - `IOException` propagada  -> NADA foi gravado; o utilizador pode repetir;
      *  - retorno normal           -> o registo está durável no log e o LSN é definitivo,
      *                                mesmo que a fase 2 tenha falhado por dentro.
@@ -384,8 +436,7 @@ public final class LeaderBot extends ListenerAdapter {
             chunkAberto.adicionar(registo);
         }
 
-        // "O registo que faz o chunk exceder o limite sela-o de imediato": o registo
-        // entra primeiro e só depois se sela — nunca se perde o que provocou o limite.
+        // O registo que faz o chunk exceder o limite entra primeiro e só depois se sela.
         if (chunkAberto.bytes() >= limiteChunk) {
             selarChunkAberto();
         }
@@ -393,11 +444,7 @@ public final class LeaderBot extends ListenerAdapter {
 
     /**
      * Fase 2 isolada: uma falha do chunk NÃO invalida um registo já durável.
-     *
-     * O chunk aberto é abandonado (fica em memória, os registos ficam no log) para
-     * que a falha não se propague a todos os registos seguintes, e o intervalo de LSN
-     * afetado fica registado como ERRO — a evidência de que existe trabalho derivado
-     * em falta. Reconstruir chunks a partir do log é o sprint seguinte.
+     * O chunk aberto é abandonado e o intervalo de LSN fica registado como ERRO.
      */
     private void entrarNoChunk(Registo registo) {
         try {
@@ -435,7 +482,6 @@ public final class LeaderBot extends ListenerAdapter {
         try {
             selarChunkAberto();
         } catch (IOException e) {
-            // A selagem por tempo é derivada: falha aqui não afeta nenhum registo durável.
             registarEvento("ERRO", "selagem por tempo falhou (lsn " + alvo.lsnMinimo()
                     + "-" + alvo.lsnMaximo() + "): " + e.getMessage());
             chunkAberto = null;
@@ -451,10 +497,9 @@ public final class LeaderBot extends ListenerAdapter {
     }
 
     /**
-     * Sela o chunk aberto: padding, cifra, escrita em `selados/`, evento SELADO
-     * e entrada no catálogo/colocação. O chunk só é descartado DEPOIS de estar
-     * gravado: uma falha aqui deixa-o aberto (os registos continuam duráveis em
-     * registos.log).
+     * Sela o chunk aberto: padding, cifra, escrita em `selados/`, desafios de posse,
+     * evento SELADO e entrada no catálogo/colocação. O chunk só é descartado DEPOIS
+     * de estar gravado.
      */
     private void selarChunkAberto() throws IOException {
         Chunk c = chunkAberto;
@@ -480,6 +525,14 @@ public final class LeaderBot extends ListenerAdapter {
                 + " bytes=" + claro.length                      // texto em claro, múltiplo de PAD_BYTES
                 + " cifrados=" + selado.tamanhoCifrado());      // .bin = claro + 16 (tag GCM)
 
+        // Desafios de posse pré-calculados sobre o texto cifrado (E2-04).
+        try {
+            desafios.gerarPara(cifrado.textoCifrado(), selado.chunkId());
+        } catch (IOException e) {
+            registarEvento("ERRO", "desafios de posse de " + selado.chunkId()
+                    + " não foram gerados: " + e.getMessage());
+        }
+
         try {
             catalogo.adicionar(selado, c.lsnMinimo(), c.lsnMaximo());
         } catch (IOException e) {
@@ -497,7 +550,7 @@ public final class LeaderBot extends ListenerAdapter {
     }
 
     // ------------------------------------------------------------------
-    // Colocação replicada (E2-03)
+    // Colocação replicada
     // ------------------------------------------------------------------
 
     /** Estado de uma colocação em curso (uma por chunk). */
@@ -533,8 +586,8 @@ public final class LeaderBot extends ListenerAdapter {
     }
 
     /**
-     * Executa uma ronda: exclui as réplicas já tentadas, reserva espaço para as
-     * que faltam e publica STORE. Agenda ACK_TIMEOUT_MS para a ronda.
+     * Executa uma ronda: exclui as réplicas já tentadas, reserva espaço para as que
+     * faltam e publica STORE. Agenda ACK_TIMEOUT_MS para a ronda.
      */
     private void colocarRonda(Colocacao c) {
         c.ronda++;
@@ -654,16 +707,72 @@ public final class LeaderBot extends ListenerAdapter {
     }
 
     /**
+     * Reparação de uma cópia em falta (E2-04): reutiliza a colocação e o caminho de
+     * ACK da E2-03, para que o ACK da réplica destino seja validado e a cópia passe a
+     * constar do catálogo. Chamado pelo Reconciler, que já reservou espaço no destino.
+     *
+     * Nota: `c` é atribuído uma única vez (é *effectively final*) porque é capturado
+     * pela lambda que agenda o fim do prazo da ronda.
+     */
+    synchronized boolean enviarReparacao(String chunkId, long tamanho, String destino,
+                                         String binB64, String hdrB64) {
+        if (fechado) return false;
+        if (catalogo.entrada(chunkId) == null) return false;
+        if (catalogo.copias(chunkId).contains(destino)) return false;
+
+        Colocacao existente = colocacoes.get(chunkId);
+        final Colocacao c;
+        if (existente != null) {
+            c = existente;
+        } else {
+            Colocacao nova = new Colocacao(chunkId, tamanho);
+            nova.tentadas.addAll(catalogo.copias(chunkId));
+            colocacoes.put(chunkId, nova);
+            c = nova;
+        }
+        if (c.storeEnviado.contains(destino)) return false;
+
+        c.tentadas.add(destino);
+        c.storeEnviado.add(destino);
+        c.reservasPendentes.add(destino);
+
+        String mensagem = new Wire.Store(chunkId, hdrB64, binB64).encode();
+        int enviadas;
+        try {
+            enviadas = publicar(Wire.topicReplica(destino), mensagem);
+        } catch (RuntimeException e) {
+            libertarTentativa(c, destino);
+            registarEvento("ERRO", "STORE de reparação " + chunkId + " -> " + destino
+                    + ": " + e.getMessage());
+            return false;
+        }
+        if (enviadas <= 0) {
+            libertarTentativa(c, destino);
+            registarEvento("ERRO", "STORE de reparação " + chunkId + " -> " + destino
+                    + ": nenhuma ligação subscrita");
+            return false;
+        }
+
+        registarEvento("STORE", chunkId + " -> " + destino + " (reparação)");
+
+        final int ronda = c.ronda;
+        agendador.schedule(() -> expirar(c, ronda), ackTimeoutMs, TimeUnit.MILLISECONDS);
+        return true;
+    }
+
+    // ------------------------------------------------------------------
+    // Mensagens recebidas das réplicas
+    // ------------------------------------------------------------------
+
+    /**
      * Callback do hub: entrega uma mensagem publicada por uma réplica em
-     * tpf-lider, já com o id AUTENTICADO da ligação (não o id escrito na
-     * mensagem). Só HB, ACK e INVENTARIO são esperados neste sprint.
+     * tpf-lider, já com o id AUTENTICADO da ligação (não o id escrito na mensagem).
      */
     synchronized void receberDoHub(String idAutenticado, String mensagem) {
         if (fechado) return;
         if (idAutenticado == null) return;
 
-        // Uma mensagem em voo de uma ligação já revogada por /replica-remover
-        // não pode ressuscitar a réplica no registo.
+        // Uma mensagem em voo de uma ligação já revogada não ressuscita a réplica.
         PubSubHub h = hub;
         if (h != null && !h.registada(idAutenticado)) {
             registarEvento("ERRO", "mensagem de réplica não registada (" + idAutenticado
@@ -683,8 +792,41 @@ public final class LeaderBot extends ListenerAdapter {
                     replicas.onHeartbeat(hb);
                 }
                 case "ACK" -> receberAck(idAutenticado, Wire.Ack.decode(mensagem));
+
+                case "DATA" -> {
+                    Wire.Data d = Wire.Data.decode(mensagem);
+                    if (!d.replica().equals(idAutenticado)) {
+                        registarEvento("ERRO", "DATA de " + idAutenticado
+                                + " com réplica de outra ligação (" + d.replica() + ")");
+                        return;
+                    }
+                    if (!pedidos.entregar(d)) {
+                        registarEvento("ERRO", "DATA " + d.chunkId() + " de " + idAutenticado
+                                + " sem pedido pendente (" + d.pedido() + ")");
+                    }
+                }
                 case "INVENTARIO" -> {
-                    // Anti-entropia e reconciliação: sprint seguinte.
+                    Wire.Inventario inv = Wire.Inventario.decode(mensagem);
+                    if (!inv.replica().equals(idAutenticado)) {
+                        registarEvento("ERRO", "INVENTARIO de " + idAutenticado
+                                + " com réplica de outra ligação (" + inv.replica() + ")");
+                        return;
+                    }
+                    reconciliador.onInventario(idAutenticado, inv.chunkIds());
+                }
+                case "MANIFESTO" -> recovery.onManifesto(Wire.Manifesto.decode(mensagem));
+
+                case "POSSE" -> {
+                    Wire.Posse p = Wire.Posse.decode(mensagem);
+                    if (!p.replica().equals(idAutenticado)) {
+                        registarEvento("ERRO", "POSSE de " + idAutenticado
+                                + " com réplica de outra ligação (" + p.replica() + ")");
+                        return;
+                    }
+                    if (!pedidos.entregar(p)) {
+                        registarEvento("ERRO", "POSSE de " + idAutenticado
+                                + " sem pedido pendente (" + p.pedido() + ")");
+                    }
                 }
                 default -> registarEvento("ERRO", "mensagem inesperada de " + idAutenticado
                         + " em " + Wire.TOPICO_LIDER + ": " + abreviar(mensagem));
@@ -698,8 +840,8 @@ public final class LeaderBot extends ListenerAdapter {
     /**
      * Valida e aplica um ACK. As três condições do enunciado, por esta ordem:
      * (1) hash == chunkId; (2) id da mensagem == id autenticado da ligação;
-     * (3) a réplica recebeu o STORE deste chunk. Um ACK rejeitado não altera
-     * o catálogo nem as reservas.
+     * (3) a réplica recebeu o STORE deste chunk. Um ACK rejeitado não altera o
+     * catálogo nem as reservas.
      */
     private synchronized void receberAck(String idLigacao, Wire.Ack ack) {
         String motivo;
@@ -741,7 +883,7 @@ public final class LeaderBot extends ListenerAdapter {
         }
 
         // A reserva passa a usados: o espaço livre não fica sobrestimado até ao
-        // próximo heartbeat. Depois do ACK, a réplica deixa de estar pendente.
+        // próximo heartbeat.
         replicas.confirmarReserva(idLigacao, c.tamanho);
         c.reservasPendentes.remove(idLigacao);
 
@@ -773,7 +915,8 @@ public final class LeaderBot extends ListenerAdapter {
 
         if (COMANDOS_ADMIN.contains(nome) && !eAdmin(ev.getMember())) {
             registarEvento("RECUSADO", "/" + nome + " de " + autor + " sem o papel " + PAPEL_ADMIN);
-            recusar(ev, "Não tem permissão para usar `/" + nome + "`: é preciso o papel `" + PAPEL_ADMIN + "`.");
+            recusar(ev, "Não tem permissão para usar `/" + nome + "`: é preciso o papel `"
+                    + PAPEL_ADMIN + "`.");
             return;
         }
 
@@ -805,13 +948,9 @@ public final class LeaderBot extends ListenerAdapter {
 
     // /registar <texto>
     private void cmdRegistar(SlashCommandInteractionEvent ev) throws ArgumentoInvalido, IOException {
-        // O texto é guardado TAL COMO FOI SUBMETIDO: espaços e mudanças de linha no
-        // início/fim podem ser significativos (código, YAML, indentação). `isBlank()`
-        // rejeita o vazio sem mutar o valor.
+        // O texto é guardado TAL COMO FOI SUBMETIDO: `isBlank()` valida sem mutar.
         String texto = textoOriginal(ev, "texto");
 
-        // Se o registo voltar daqui, está durável — mesmo que o chunk tenha falhado
-        // por dentro (a falha é derivada e fica registada como ERRO em eventos-lider.txt).
         Registo registo = registar(ev.getUser().getName(), CANAL_ARQUIVO, texto);
         responder(ev, "Registado com LSN **" + registo.lsn() + "**.");
     }
@@ -839,10 +978,18 @@ public final class LeaderBot extends ListenerAdapter {
             }
         }
 
+        Catalog.Contagens cont = catalogo.contagens();
         sb.append("**Catálogo**: ").append(catalogo.total()).append(" chunks · SELADO ")
                 .append(catalogo.contar(Catalog.Estado.SELADO)).append(" · DURAVEL ")
-                .append(catalogo.contar(Catalog.Estado.DURAVEL)).append(" · subreplicados ")
-                .append(catalogo.subreplicados()).append('\n');
+                .append(catalogo.contar(Catalog.Estado.DURAVEL)).append('\n');
+        sb.append("**Replicação**: R=").append(fatorR)
+                .append(" · <R: ").append(cont.menosR())
+                .append(" · =R: ").append(cont.exatamenteR())
+                .append(" · >R: ").append(cont.maisR()).append('\n');
+        sb.append("**Manutenção**: manifesto v").append(manifestos.versao())
+                .append(" · reparações em curso: ").append(reparacoesEmCurso())
+                .append(" · desafios pendentes: ").append(desafios.total()).append('\n');
+
         sb.append(estadoDoChunkAberto());
         if (log.estaBloqueado()) sb.append(" · log em fail-stop (reinicie o líder)");
         responder(ev, limitar(sb.toString()));
@@ -852,8 +999,16 @@ public final class LeaderBot extends ListenerAdapter {
     private void cmdConfig(SlashCommandInteractionEvent ev) throws ArgumentoInvalido {
         if (!"r".equals(ev.getSubcommandName()))
             throw new ArgumentoInvalido("Subcomando desconhecido. Use `/config r <n>`.");
-        long n = inteiro(ev, "n", 1, Integer.MAX_VALUE);
-        responder(ev, "`/config r` recebido: n=" + n + " — ainda não implementado");
+        int n = (int) inteiro(ev, "n", 1, Integer.MAX_VALUE);
+
+        int anterior = fatorR;
+        fatorR = n;
+        catalogo.setR(n);
+        registarEvento("CONFIG", "R " + anterior + " -> " + n);
+
+        responder(ev, "`R` alterado de **" + anterior + "** para **" + n
+                + "**. O reconciliador converge no próximo ciclo ("
+                + Wire.RECONCILIACAO_MS + " ms): repõe cópias se aumentou, apaga o excesso se baixou.");
     }
 
     // /recuperar <de> <ate>
@@ -861,8 +1016,52 @@ public final class LeaderBot extends ListenerAdapter {
         long de = inteiro(ev, "de", 1, Long.MAX_VALUE);
         long ate = inteiro(ev, "ate", 1, Long.MAX_VALUE);
         if (de > ate)
-            throw new ArgumentoInvalido("Intervalo inválido: `de` (" + de + ") tem de ser ≤ `ate` (" + ate + ").");
-        responder(ev, "`/recuperar` recebido: de=" + de + ", ate=" + ate + " — ainda não implementado");
+            throw new ArgumentoInvalido("Intervalo inválido: `de` (" + de
+                    + ") tem de ser ≤ `ate` (" + ate + ").");
+
+        ev.deferReply().queue(
+                ok -> rajadaExecutor.execute(() -> recuperarParaDiscord(ev, de, ate)),
+                erro -> registarEvento("ERRO", "falha ao adiar a resposta de /recuperar: "
+                        + erro.getMessage()));
+    }
+
+    /** Recuperação parcial: lê só das réplicas (nunca de selados/ nem de registos.log). */
+    private void recuperarParaDiscord(SlashCommandInteractionEvent ev, long de, long ate) {
+        try {
+            Recovery.Resultado r = recovery.recuperar(de, ate);
+
+            StringBuilder sb = new StringBuilder();
+            sb.append("Recuperados **").append(r.registos().size()).append("** registos de LSN ")
+                    .append(de).append(" a ").append(ate).append(".\n");
+            sb.append("Réplicas usadas: ")
+                    .append(r.replicasUsadas().isEmpty() ? "nenhuma"
+                            : String.join(", ", r.replicasUsadas())).append('\n');
+
+            if (!r.falhas().isEmpty()) {
+                sb.append("**Falhas** (").append(r.falhas().size()).append("):\n");
+                int limite = Math.min(r.falhas().size(), 8);
+                for (int i = 0; i < limite; i++) {
+                    Recovery.Falha f = r.falhas().get(i);
+                    sb.append("· ").append(f.chunkId()).append(" @ ").append(f.replica())
+                            .append(" — ").append(f.motivo()).append('\n');
+                }
+            }
+            if (!r.intervalosEmFalta().isEmpty()) {
+                sb.append("⚠️ LSN em falta: ")
+                        .append(String.join(", ", r.intervalosEmFalta())).append('\n');
+            }
+
+            for (Registo reg : r.registos()) {
+                sb.append('`').append(reg.lsn()).append("` ").append(eco(reg.texto())).append('\n');
+            }
+
+            ev.getHook().sendMessage(limitar(sb.toString())).setAllowedMentions(List.of()).queue();
+
+        } catch (RuntimeException e) {
+            registarEvento("ERRO", "/recuperar " + de + "-" + ate + ": " + e.getMessage());
+            ev.getHook().sendMessage("❌ A recuperação falhou: " + e.getMessage())
+                    .setAllowedMentions(List.of()).queue();
+        }
     }
 
     // /replica-token
@@ -897,17 +1096,27 @@ public final class LeaderBot extends ListenerAdapter {
         try {
             boolean existia = h.removerReplica(id);
             replicas.remover(id);
-            if (existia) {
-                registarEvento("REMOVIDA", id);
-                responder(ev, "Réplica **" + id + "** removida: chave revogada, ligação fechada e"
-                        + " excluída da colocação. As cópias que tinha ficam no catálogo até à"
-                        + " reconciliação do próximo sprint.");
-            } else {
+            if (!existia) {
                 recusar(ev, "Não existe réplica registada com o id \"" + eco(id) + "\".");
+                return;
             }
+
+            // As cópias dessa réplica deixam de contar: sai do catálogo e o
+            // reconciliador repõe as cópias em falta na ronda seguinte.
+            int removidas = 0;
+            for (Catalog.EntradaCatalogo e : catalogo.entradas()) {
+                if (catalogo.removerReplica(e.chunkId(), id)) removidas++;
+            }
+
+            registarEvento("REMOVIDA", id + " (cópias retiradas do catálogo: " + removidas + ")");
+            responder(ev, "Réplica **" + id + "** removida: chave revogada, ligação fechada e "
+                    + removidas + " cópias retiradas do catálogo. A reposição das cópias em falta"
+                    + " acontece na próxima ronda de reconciliação.");
+
         } catch (IOException e) {
             registarEvento("ERRO", "/replica-remover " + id + ": " + e.getMessage());
-            recusar(ev, "❌ Não foi possível gravar `replicas.txt`: " + e.getMessage());
+            recusar(ev, "❌ Não foi possível atualizar o catálogo ou `replicas.txt`: "
+                    + e.getMessage());
         }
     }
 
@@ -919,7 +1128,8 @@ public final class LeaderBot extends ListenerAdapter {
 
         ev.deferReply().queue(
                 ok -> rajadaExecutor.execute(() -> executarRajada(ev, autor, n, intervalo)),
-                erro -> registarEvento("ERRO", "falha ao adiar a resposta de /rajada: " + erro.getMessage()));
+                erro -> registarEvento("ERRO", "falha ao adiar a resposta de /rajada: "
+                        + erro.getMessage()));
     }
 
     /** n registos sintéticos pelo MESMO caminho de /registar (LSN + fsync + chunk). */
@@ -942,11 +1152,9 @@ public final class LeaderBot extends ListenerAdapter {
     }
 
     /**
-     * Injeta `n` registos pelo MESMO caminho de `/registar` (LSN + fsync + chunk) e
-     * devolve `{primeiroLsn, ultimoLsn}`.
-     *
-     * Separado do envio da resposta para poder ser exercitado por testes: a resposta
-     * exige um evento do Discord, a injecção não.
+     * Injeta `n` registos pelo MESMO caminho de `/registar` e devolve
+     * `{primeiroLsn, ultimoLsn}`. Separado do envio da resposta para poder ser
+     * exercitado por testes.
      */
     long[] injetarRajada(String autor, long n, long intervalo) throws IOException, InterruptedException {
         long primeiro = -1;
@@ -971,8 +1179,7 @@ public final class LeaderBot extends ListenerAdapter {
         if (!CANAL_ARQUIVO.equals(ev.getChannel().getName())) return;
 
         String autor = ev.getAuthor().getName();
-        // getContentRaw() não apara nada: mesma semântica de /registar, pelo que o
-        // mesmo texto produz o mesmo registo por qualquer das vias.
+        // getContentRaw() não apara nada: mesma semântica de /registar.
         String texto = ev.getMessage().getContentRaw();
 
         try {
@@ -1029,8 +1236,7 @@ public final class LeaderBot extends ListenerAdapter {
      * Regra única de validação de texto, testável sem JDA.
      *
      * `isBlank()` VALIDA (rejeita o vazio e o só-espaços) e `trim()` MUTA — só se
-     * aplica quando o valor é um token. Assim `"  olá  "` em /registar fica intacto,
-     * mas `"  abc  "` em /replica-remover passa a `"abc"` antes da regex do id.
+     * aplica quando o valor é um token.
      */
     static String validarTexto(String valor, String nome, boolean aparar) throws ArgumentoInvalido {
         if (valor == null || valor.isBlank()) {
@@ -1039,7 +1245,8 @@ public final class LeaderBot extends ListenerAdapter {
         return aparar ? valor.trim() : valor;
     }
 
-    static long inteiro(SlashCommandInteractionEvent ev, String nome, long min, long max) throws ArgumentoInvalido {
+    static long inteiro(SlashCommandInteractionEvent ev, String nome, long min, long max)
+            throws ArgumentoInvalido {
         OptionMapping op = ev.getOption(nome);
         if (op == null) throw new ArgumentoInvalido("Falta o argumento `" + nome + "`.");
 
@@ -1061,7 +1268,8 @@ public final class LeaderBot extends ListenerAdapter {
 
     static void recusar(SlashCommandInteractionEvent ev, String texto) {
         if (ev.isAcknowledged()) {
-            ev.getHook().sendMessage("❌ " + texto).setEphemeral(true).setAllowedMentions(List.of()).queue();
+            ev.getHook().sendMessage("❌ " + texto).setEphemeral(true)
+                    .setAllowedMentions(List.of()).queue();
         } else {
             ev.reply("❌ " + texto).setEphemeral(true).setAllowedMentions(List.of()).queue();
         }
@@ -1077,11 +1285,16 @@ public final class LeaderBot extends ListenerAdapter {
         return valor.length() <= MAX_ECO ? valor : valor.substring(0, MAX_ECO) + "…";
     }
 
-    /** Descrição do chunk aberto, lida sob o lock (não bloqueia escritas por muito tempo). */
+    /** Descrição do chunk aberto, lida sob o lock. */
     private synchronized String estadoDoChunkAberto() {
         if (chunkAberto == null) return "chunk aberto: nenhum";
         return "chunk aberto: " + chunkAberto.tamanho() + " registos, "
                 + chunkAberto.bytes() + "/" + limiteChunk + " bytes";
+    }
+
+    /** Nº de reparações/colocações em curso; lido sob o lock da instância. */
+    private synchronized int reparacoesEmCurso() {
+        return colocacoes.size();
     }
 
     private static String formatarBytes(long bytes) {
@@ -1108,15 +1321,46 @@ public final class LeaderBot extends ListenerAdapter {
         }, periodo, periodo, TimeUnit.MILLISECONDS);
     }
 
+    /** Arranca o reconciliador periódico (manutenção da replicação). */
+    void iniciarReconciliacao() {
+        reconciliador.arrancar();
+        registarEvento("ARRANQUE", "reconciliador ativo a cada " + Wire.RECONCILIACAO_MS
+                + " ms · manifesto a cada " + Wire.MANIFESTO_MS + " ms ou por alteração");
+    }
+
+    /**
+     * Recuperação total no arranque: só com `master.key` e `replicas.txt`.
+     * Reconstrói `catalogo.txt` e `registos.log` a partir dos manifestos e
+     * inventários das réplicas, e garante que a versão seguinte do manifesto é
+     * superior à mais alta recuperada.
+     */
+    synchronized void recuperarTudo() {
+        try {
+            Recovery.Resumo resumo = recovery.recuperarTudo();
+            registarEvento("ARRANQUE", "recuperação total: LSN " + resumo.lsnDe() + "-"
+                    + resumo.lsnAte() + ", " + resumo.nRegistos() + " registos, manifesto v"
+                    + resumo.versaoManifesto() + ", " + resumo.chunks() + " chunks");
+            manifestos.fixarMinimo(resumo.versaoManifesto() + 1);
+        } catch (IOException e) {
+            registarEvento("ERRO", "recuperação total falhou: " + e.getMessage());
+            System.err.println("ERRO FATAL: recuperação total falhou: " + e.getMessage()
+                    + " (o líder não pode arrancar com o catálogo em falta)");
+            System.exit(1);
+        }
+    }
+
     private void registarEvento(String evento, String detalhe) {
         eventos.registar(evento, detalhe);
         System.out.println(evento + " " + detalhe);
     }
 
-    /** Fecho limpo: sela o chunk pendente, fecha hub, canais e o agendador. */
+    /** Fecho limpo: sela o chunk pendente, fecha reconciliação, hub, canais e agendador. */
     synchronized void fechar() {
         if (fechado) return;
         fechado = true;
+
+        reconciliador.fechar();
+
         // Primeiro impede novas rajadas: /rajada pode estar a dormir entre registos.
         rajadaExecutor.shutdownNow();
         hubExecutor.shutdownNow();
@@ -1179,21 +1423,25 @@ public final class LeaderBot extends ListenerAdapter {
 
     ReplicaRegistry replicas() { return replicas; }
 
-    int quorum() { return catalogo == null ? Wire.quorumDurabilidade() : Wire.quorumDurabilidade(fatorR, catalogo.wMin()); }
+    int quorum() { return Wire.quorumDurabilidade(fatorR, catalogo.wMin()); }
 
     /**
-     * Devolve a mensagem de recusa se existirem dados do arquivo sem master.key, ou null se
-     * o arranque pode prosseguir. Chamado ANTES de Wire.carregarOuCriarMasterKey.
+     * Devolve a mensagem de recusa se existirem dados do arquivo sem master.key, ou
+     * null se o arranque pode prosseguir. Chamado ANTES de carregarOuCriarMasterKey.
      */
     static String recusaPorFaltaDeChave(Path caminhoChave, Path pastaDados, boolean aceitarNovaChave) {
         if (aceitarNovaChave || Files.exists(caminhoChave)) return null;
 
-        boolean temLog     = Files.exists(pastaDados.resolve(LogRegistos.FICHEIRO));
-        boolean temEventos = Files.exists(pastaDados.resolve(LogRegistos.FICHEIRO_EVENTOS));
-        boolean temSelados = Files.isDirectory(pastaDados.resolve(Sealed.PASTA));
-        boolean temCatalogo = Files.exists(pastaDados.resolve(Catalog.FICHEIRO));
-        boolean temReplicas = Files.exists(pastaDados.resolve(PubSubHub.FICHEIRO_REPLICAS));
-        if (!temLog && !temEventos && !temSelados && !temCatalogo && !temReplicas) return null;
+        boolean temLog       = Files.exists(pastaDados.resolve(LogRegistos.FICHEIRO));
+        boolean temEventos   = Files.exists(pastaDados.resolve(LogRegistos.FICHEIRO_EVENTOS));
+        boolean temSelados   = Files.isDirectory(pastaDados.resolve(Sealed.PASTA));
+        boolean temCatalogo  = Files.exists(pastaDados.resolve(Catalog.FICHEIRO));
+        boolean temReplicas  = Files.exists(pastaDados.resolve(PubSubHub.FICHEIRO_REPLICAS));
+        boolean temManifesto = Files.exists(pastaDados.resolve(Manifestos.FICHEIRO_VERSAO));
+        boolean temDesafios  = Files.exists(pastaDados.resolve(Desafios.FICHEIRO));
+
+        if (!temLog && !temEventos && !temSelados && !temCatalogo && !temReplicas
+                && !temManifesto && !temDesafios) return null;
 
         return "existem dados do arquivo em " + pastaDados.toAbsolutePath()
                 + " mas falta a chave mestra " + caminhoChave.toAbsolutePath() + "."

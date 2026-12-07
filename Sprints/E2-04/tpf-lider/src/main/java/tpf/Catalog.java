@@ -19,33 +19,26 @@ import java.util.Set;
 import java.util.UUID;
 
 /**
- * Catálogo do líder (E2-03, objetivo 7): onde está cada chunk.
- *
- * Formato de {@code catalogo.txt}, uma linha por chunk:
+ * Catálogo do líder: onde está cada chunk.
  *
  *   chunkId;lsnDe;lsnAte;tamanho;replicas;estado
  *
- * {@code replicas} é a lista das réplicas com cópia CONFIRMADA, separada por
- * vírgulas (pode ser vazia). {@code estado} é SELADO (ainda não cumpre as
- * restrições de durabilidade) ou DURAVEL (cumpre-as). Um chunk diz-se
- * SUBREPLICADO quando tem menos de R cópias; isso é derivado do número de
- * cópias e não é um estado — um chunk pode ser DURAVEL e subreplicado.
+ * E2-04: R passa a ser mutável (/config r), o catálogo sabe serializar-se para
+ * manifesto (paraManifesto/deManifesto), aceita cópias vindas de INVENTARIO
+ * (adicionarReplica), remove cópias (removerReplica e DELETE), responde a
+ * intervalos de LSN (chunksEntre) e sabe quais as cópias em réplicas não mortas.
  *
- * O ficheiro é reescrito de forma atómica (temporário + ATOMIC_MOVE) a cada
- * alteração, e é carregado no arranque do líder. Todos os métodos são
- * sincronizados: o catálogo é tocado por threads do Discord, do hub e do
- * agendador de ACK.
+ * Todas as alterações reescrevem catalogo.txt atomicamente.
  */
 public final class Catalog {
 
     public static final String FICHEIRO = "catalogo.txt";
 
-    public enum Estado {
-        SELADO,
-        DURAVEL
-    }
+    public enum Estado { SELADO, DURAVEL }
 
-    /** Uma linha do catálogo. */
+    /** Contagens pedidas por /estado. */
+    public record Contagens(int menosR, int exatamenteR, int maisR) {}
+
     public static final class EntradaCatalogo {
         private final String chunkId;
         private final long lsnDe;
@@ -56,9 +49,8 @@ public final class Catalog {
 
         EntradaCatalogo(String chunkId, long lsnDe, long lsnAte, long tamanho, Estado estado) {
             if (chunkId == null || chunkId.isEmpty()) throw new IllegalArgumentException("chunkId vazio");
-            if (lsnDe < 1 || lsnAte < lsnDe) {
+            if (lsnDe < 1 || lsnAte < lsnDe)
                 throw new IllegalArgumentException("intervalo de LSN inválido: " + lsnDe + "-" + lsnAte);
-            }
             if (tamanho < 0) throw new IllegalArgumentException("tamanho negativo");
             this.chunkId = chunkId;
             this.lsnDe = lsnDe;
@@ -75,7 +67,6 @@ public final class Catalog {
         public Set<String> replicas() { return Set.copyOf(replicas); }
         public int numeroCopias() { return replicas.size(); }
 
-        /** Cópia imutável para leitura fora do lock do catálogo. */
         EntradaCatalogo copia() {
             EntradaCatalogo c = new EntradaCatalogo(chunkId, lsnDe, lsnAte, tamanho, estado);
             c.replicas.addAll(replicas);
@@ -85,9 +76,10 @@ public final class Catalog {
 
     private final Path pasta;
     private final Path ficheiro;
-    private final int r;
     private final int wMin;
+    private volatile int r;
     private final Map<String, EntradaCatalogo> chunks = new LinkedHashMap<>();
+    private long mutacoes;      // contador de alterações, para o reconciliador
 
     private Catalog(Path pasta, int r, int wMin) {
         if (pasta == null) throw new IllegalArgumentException("pasta nula");
@@ -97,16 +89,10 @@ public final class Catalog {
         this.wMin = wMin;
     }
 
-    /** Catálogo vazio (primeiro arranque ou testes). */
-    public static Catalog vazio(Path pasta) {
-        return vazio(pasta, Wire.R, Wire.W_MIN);
-    }
+    public static Catalog vazio(Path pasta) { return vazio(pasta, Wire.R, Wire.W_MIN); }
 
-    static Catalog vazio(Path pasta, int r, int wMin) {
-        return new Catalog(pasta, r, wMin);
-    }
+    static Catalog vazio(Path pasta, int r, int wMin) { return new Catalog(pasta, r, wMin); }
 
-    /** Carrega {@code catalogo.txt}, se existir; um ficheiro inexistente dá um catálogo vazio. */
     public static Catalog carregar(Path pasta) throws IOException {
         return carregar(pasta, Wire.R, Wire.W_MIN);
     }
@@ -114,41 +100,53 @@ public final class Catalog {
     static Catalog carregar(Path pasta, int r, int wMin) throws IOException {
         Catalog c = new Catalog(pasta, r, wMin);
         if (!Files.exists(c.ficheiro)) return c;
+        for (EntradaCatalogo e : c.analisar(Files.readString(c.ficheiro, StandardCharsets.UTF_8))) {
+            if (c.chunks.putIfAbsent(e.chunkId, e) != null)
+                throw new IOException(FICHEIRO + ": chunkId repetido (" + e.chunkId + ")");
+        }
+        return c;
+    }
 
-        List<String> linhas = Files.readAllLines(c.ficheiro, StandardCharsets.UTF_8);
+    /** Reconstrói o catálogo a partir do texto em claro de um manifesto. */
+    public static Catalog deManifesto(byte[] claro, Path pasta) throws IOException {
+        return deManifesto(claro, pasta, Wire.R, Wire.W_MIN);
+    }
+
+    static Catalog deManifesto(byte[] claro, Path pasta, int r, int wMin) throws IOException {
+        if (claro == null) throw new IOException("manifesto vazio");
+        Catalog c = new Catalog(pasta, r, wMin);
+        for (EntradaCatalogo e : c.analisar(new String(claro, StandardCharsets.UTF_8))) {
+            if (c.chunks.putIfAbsent(e.chunkId, e) != null)
+                throw new IOException("manifesto: chunkId repetido (" + e.chunkId + ")");
+        }
+        return c;
+    }
+
+    private List<EntradaCatalogo> analisar(String texto) throws IOException {
+        List<EntradaCatalogo> out = new ArrayList<>();
+        String[] linhas = texto.split("\n", -1);
         int numero = 0;
         for (String linha : linhas) {
             numero++;
             if (linha.isEmpty()) {
-                // Só a última linha vazia (do '\n' final) é tolerada.
-                if (numero == linhas.size()) continue;
-                throw new IOException("catalogo.txt, linha " + numero + ": linha vazia");
+                if (numero >= linhas.length) continue;      // '\n' final
+                throw new IOException(FICHEIRO + ", linha " + numero + ": linha vazia");
             }
-            EntradaCatalogo e = c.analisarLinha(linha, numero);
-            if (c.chunks.putIfAbsent(e.chunkId, e) != null) {
-                throw new IOException("catalogo.txt, linha " + numero
-                        + ": chunkId repetido (" + e.chunkId + ")");
-            }
+            out.add(analisarLinha(linha, numero));
         }
-        return c;
+        return out;
     }
 
     private EntradaCatalogo analisarLinha(String linha, int numero) throws IOException {
         String[] p = linha.split(";", -1);
         if (p.length != 6) {
-            throw new IOException("catalogo.txt, linha " + numero
-                    + ": esperava 6 campos (chunkId;lsnDe;lsnAte;tamanho;replicas;estado), encontrei "
-                    + p.length);
+            throw new IOException(FICHEIRO + ", linha " + numero
+                    + ": esperava 6 campos (chunkId;lsnDe;lsnAte;tamanho;replicas;estado), encontrei " + p.length);
         }
         try {
-            String chunkId = p[0];
-            if (chunkId.isEmpty()) throw new IllegalArgumentException("chunkId vazio");
-            long lsnDe = Long.parseLong(p[1]);
-            long lsnAte = Long.parseLong(p[2]);
-            long tamanho = Long.parseLong(p[3]);
-            Estado estado = Estado.valueOf(p[5]);
-
-            EntradaCatalogo e = new EntradaCatalogo(chunkId, lsnDe, lsnAte, tamanho, estado);
+            if (p[0].isEmpty()) throw new IllegalArgumentException("chunkId vazio");
+            EntradaCatalogo e = new EntradaCatalogo(p[0], Long.parseLong(p[1]), Long.parseLong(p[2]),
+                    Long.parseLong(p[3]), Estado.valueOf(p[5]));
             if (!p[4].isEmpty()) {
                 for (String id : p[4].split(",", -1)) {
                     if (id.isEmpty()) throw new IllegalArgumentException("réplica vazia na lista");
@@ -156,70 +154,123 @@ public final class Catalog {
                 }
             }
             return e;
-        } catch (IllegalArgumentException e) {
-            throw new IOException("catalogo.txt, linha " + numero + ": " + e.getMessage(), e);
+        } catch (IllegalArgumentException ex) {
+            throw new IOException(FICHEIRO + ", linha " + numero + ": " + ex.getMessage(), ex);
         }
     }
+
+    // ------------------------------------------------------------------
+    // Parâmetros
+    // ------------------------------------------------------------------
+
+    public int r() { return r; }
+
+    public int wMin() { return wMin; }
+
+    /** /config r: o catálogo e o reconciliador passam a convergir para o novo R. */
+    public synchronized void setR(int novo) {
+        if (novo < 1) throw new IllegalArgumentException("R tem de ser >= 1");
+        this.r = novo;
+        mutacoes++;
+    }
+
+    public synchronized long mutacoes() { return mutacoes; }
 
     // ------------------------------------------------------------------
     // Alterações
     // ------------------------------------------------------------------
 
-    /**
-     * Insere o chunk no catálogo com estado SELADO e sem cópias. Se o chunk
-     * já existir (mesmo id = mesmo conteúdo), não é duplicado: um chunk é
-     * imutável e endereçado pelo hash.
-     */
+    /** Insere o chunk como SELADO e sem cópias (idempotente pelo chunkId). */
     public synchronized EntradaCatalogo adicionar(Sealed selado, long lsnDe, long lsnAte)
             throws IOException {
         if (selado == null) throw new IllegalArgumentException("chunk nulo");
-        EntradaCatalogo existente = chunks.get(selado.chunkId());
+        return adicionar(selado.chunkId(), lsnDe, lsnAte, selado.tamanhoCifrado(), Set.of(), Estado.SELADO);
+    }
+
+    /** Insere/hidrata um chunk (usado pela recuperação total, onde não há Sealed). */
+    public synchronized EntradaCatalogo adicionar(String chunkId, long lsnDe, long lsnAte,
+                                                  long tamanho, Set<String> replicas, Estado estado)
+            throws IOException {
+        EntradaCatalogo existente = chunks.get(chunkId);
         if (existente != null) return existente.copia();
 
-        EntradaCatalogo e = new EntradaCatalogo(selado.chunkId(), lsnDe, lsnAte,
-                selado.tamanhoCifrado(), Estado.SELADO);
+        EntradaCatalogo e = new EntradaCatalogo(chunkId, lsnDe, lsnAte, tamanho, estado);
+        if (replicas != null) e.replicas.addAll(replicas);
         chunks.put(e.chunkId, e);
+        mutacoes++;
         gravarAtomico();
         return e.copia();
     }
 
-    /**
-     * Acrescenta uma cópia confirmada por ACK e atualiza o estado para
-     * DURAVEL quando o número de cópias atinge
-     * {@code max(W_MIN, ⌊R/2⌋+1)}. Devolve false se o chunk não existir.
-     */
     public synchronized boolean confirmar(String chunkId, String replica) throws IOException {
         if (chunkId == null || replica == null || replica.isEmpty()) return false;
         EntradaCatalogo e = chunks.get(chunkId);
         if (e == null) return false;
 
-        Estado estadoAnterior = e.estado;
+        Estado anterior = e.estado;
         boolean adicionada = e.replicas.add(replica);
         boolean mudou = adicionada;
-        if (e.estado == Estado.SELADO
-                && e.replicas.size() >= Wire.quorumDurabilidade(r, wMin)) {
+        if (e.estado == Estado.SELADO && e.replicas.size() >= Wire.quorumDurabilidade(r, wMin)) {
             e.estado = Estado.DURAVEL;
             mudou = true;
         }
         if (mudou) {
+            mutacoes++;
             try {
                 gravarAtomico();
             } catch (IOException ex) {
                 if (adicionada) e.replicas.remove(replica);
-                e.estado = estadoAnterior;
+                e.estado = anterior;
                 throw ex;
             }
         }
         return true;
     }
 
+    /** Regista uma cópia descoberta por INVENTARIO. */
+    public synchronized boolean adicionarReplica(String chunkId, String replica) throws IOException {
+        return confirmar(chunkId, replica);
+    }
+
+    /** Remove uma cópia (DELETE do excesso ou POSSE_FALHOU). */
+    public synchronized boolean removerReplica(String chunkId, String replica) throws IOException {
+        if (chunkId == null || replica == null || replica.isEmpty()) return false;
+        EntradaCatalogo e = chunks.get(chunkId);
+        if (e == null || !e.replicas.remove(replica)) return false;
+        mutacoes++;
+        gravarAtomico();
+        return true;
+    }
+
+    /** Substitui todo o conteúdo (recuperação total). */
+    public synchronized void substituirPor(Catalog outro) throws IOException {
+        if (outro == null) throw new IllegalArgumentException("catálogo nulo");
+        chunks.clear();
+        for (EntradaCatalogo e : outro.entradas()) {
+            chunks.put(e.chunkId(), e.copia());
+        }
+        mutacoes++;
+        gravarAtomico();
+    }
+
     // ------------------------------------------------------------------
     // Leitura
     // ------------------------------------------------------------------
 
+    public synchronized boolean conhece(String chunkId) { return chunks.containsKey(chunkId); }
+
     public synchronized Set<String> copias(String chunkId) {
         EntradaCatalogo e = chunks.get(chunkId);
         return e == null ? Set.of() : Set.copyOf(e.replicas);
+    }
+
+    /** Cópias do chunk em réplicas que não estão na lista de mortas. */
+    public synchronized Set<String> copiasNaoMortas(String chunkId, Set<String> mortas) {
+        EntradaCatalogo e = chunks.get(chunkId);
+        if (e == null) return Set.of();
+        Set<String> out = new LinkedHashSet<>(e.replicas);
+        if (mortas != null) out.removeAll(mortas);
+        return out;
     }
 
     public synchronized Estado estado(String chunkId) {
@@ -239,9 +290,17 @@ public final class Catalog {
         return out;
     }
 
-    public synchronized int total() {
-        return chunks.size();
+    /** Entradas que cobrem (total ou parcialmente) o intervalo pedido, por LSN. */
+    public synchronized List<EntradaCatalogo> chunksEntre(long lsnDe, long lsnAte) {
+        List<EntradaCatalogo> out = new ArrayList<>();
+        for (EntradaCatalogo e : chunks.values()) {
+            if (e.lsnAte >= lsnDe && e.lsnDe <= lsnAte) out.add(e.copia());
+        }
+        out.sort(Comparator.comparingLong(EntradaCatalogo::lsnDe));
+        return out;
     }
+
+    public synchronized int total() { return chunks.size(); }
 
     public synchronized int contar(Estado estado) {
         int n = 0;
@@ -249,36 +308,35 @@ public final class Catalog {
         return n;
     }
 
-    /** Chunks com menos de R cópias confirmadas (condição derivada, não um estado). */
-    public synchronized int subreplicados() {
-        int n = 0;
-        for (EntradaCatalogo e : chunks.values()) if (e.replicas.size() < r) n++;
-        return n;
+    public synchronized int subreplicados() { return contagens().menosR(); }
+
+    public synchronized Contagens contagens() {
+        int menos = 0, exatos = 0, mais = 0;
+        for (EntradaCatalogo e : chunks.values()) {
+            int n = e.replicas.size();
+            if (n < r) menos++;
+            else if (n == r) exatos++;
+            else mais++;
+        }
+        return new Contagens(menos, exatos, mais);
     }
 
-    /** Quantas entradas do catálogo têm cópia confirmada na réplica indicada. */
     public synchronized int chunksPorReplica(String replica) {
         int n = 0;
         for (EntradaCatalogo e : chunks.values()) if (e.replicas.contains(replica)) n++;
         return n;
     }
 
-    public int r() { return r; }
-
-    public int wMin() { return wMin; }
-
     // ------------------------------------------------------------------
-    // Persistência
+    // Manifesto
     // ------------------------------------------------------------------
 
-    /**
-     * Reescreve o catálogo atomicamente: escreve um temporário na mesma pasta,
-     * força-o para o disco e só depois faz ATOMIC_MOVE sobre o ficheiro final.
-     * Um leitor nunca vê um catálogo a meio; um crash deixa o anterior.
-     */
-    public synchronized void gravarAtomico() throws IOException {
-        Files.createDirectories(pasta);
+    /** Texto em claro do manifesto (o formato do ficheiro, ordenado por chunkId). */
+    public synchronized byte[] paraManifesto() {
+        return serializar().getBytes(StandardCharsets.UTF_8);
+    }
 
+    private String serializar() {
         List<EntradaCatalogo> ordenadas = new ArrayList<>(chunks.values());
         ordenadas.sort(Comparator.comparing(EntradaCatalogo::chunkId));
 
@@ -286,19 +344,26 @@ public final class Catalog {
         for (EntradaCatalogo e : ordenadas) {
             List<String> reps = new ArrayList<>(e.replicas);
             reps.sort(String::compareTo);
-            sb.append(e.chunkId).append(';')
-                    .append(e.lsnDe).append(';')
-                    .append(e.lsnAte).append(';')
-                    .append(e.tamanho).append(';')
-                    .append(String.join(",", reps)).append(';')
+            sb.append(e.chunkId).append(';').append(e.lsnDe).append(';').append(e.lsnAte).append(';')
+                    .append(e.tamanho).append(';').append(String.join(",", reps)).append(';')
                     .append(e.estado.name()).append('\n');
         }
+        return sb.toString();
+    }
+
+    // ------------------------------------------------------------------
+    // Persistência
+    // ------------------------------------------------------------------
+
+    public synchronized void gravarAtomico() throws IOException {
+        Files.createDirectories(pasta);
+        String texto = serializar();
 
         Path temporario = pasta.resolve("." + FICHEIRO + "." + UUID.randomUUID() + ".tmp");
         try {
             try (FileChannel ch = FileChannel.open(temporario, StandardOpenOption.CREATE_NEW,
                     StandardOpenOption.WRITE)) {
-                ByteBuffer buf = ByteBuffer.wrap(sb.toString().getBytes(StandardCharsets.UTF_8));
+                ByteBuffer buf = ByteBuffer.wrap(texto.getBytes(StandardCharsets.UTF_8));
                 while (buf.hasRemaining()) ch.write(buf);
                 ch.force(true);
             }
@@ -306,10 +371,9 @@ public final class Catalog {
                 Files.move(temporario, ficheiro, StandardCopyOption.ATOMIC_MOVE,
                         StandardCopyOption.REPLACE_EXISTING);
             } catch (AtomicMoveNotSupportedException e) {
-                // Fallback documentado: nunca acontece em sistemas de ficheiros locais.
                 Files.move(temporario, ficheiro, StandardCopyOption.REPLACE_EXISTING);
             }
-            Fs.sincronizarPasta(pasta);            // entrada de diretório durável
+            Fs.sincronizarPasta(pasta);
         } finally {
             Files.deleteIfExists(temporario);
         }

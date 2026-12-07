@@ -4,11 +4,13 @@ import java.io.IOException;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.WebSocket;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.security.GeneralSecurityException;
 import java.security.KeyPair;
 import java.time.Duration;
 import java.util.Base64;
+import java.util.List;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.CompletionStage;
 import java.util.concurrent.CountDownLatch;
@@ -23,25 +25,24 @@ import java.util.function.Consumer;
 import java.util.regex.Pattern;
 
 /**
- * Réplica do arquivo distribuído (E2-03, objetivo 4).
+ * Réplica do arquivo distribuído.
  *
  *   ReplicaService <id> <url> <quotaBytes> [token]
  *
- * A réplica guarda apenas bytes cifrados. Nunca recebe nem guarda a master
- * key, o catálogo em claro ou registos em claro.
+ * A réplica guarda apenas bytes cifrados. Nunca recebe nem guarda a master key,
+ * o catálogo em claro, o manifesto em claro ou registos em claro.
  *
- * Ciclo de vida:
- *  - lê ou cria o par Ed25519 em dados-<id>/ (PKCS#8 + X.509, permissões 600);
- *  - liga-se ao hub com java.net.http.WebSocket e envia OLA (com chave e
- *    token no primeiro registo);
- *  - responde ao DESAFIO com PROVA Ed25519 e subscreve tpf-r-<id> e tpf-ctl;
- *  - publica INVENTARIO depois de cada ligação e HB a cada PERIODO_HB_MS;
- *  - em STORE verifica quota e hash, grava .bin/.hdr com ATOMIC_MOVE e só
- *    depois publica ACK;
- *  - se a ligação cair, volta a ligar com backoff exponencial 1 s -> 30 s.
+ * E2-03: OLA/DESAFIO/PROVA, SUB, HB, INVENTARIO, STORE e ACK; backoff 1 s -> 30 s.
+ *
+ * E2-04:
+ *  - FETCH  -> DATA (o .hdr é metadado público e passa a ser interpretado);
+ *  - DELETE -> apaga .bin e .hdr, atualiza usados, regista REMOVIDO;
+ *  - MANIFESTO -> guarda em manifesto.bin/manifesto.hdr só se a versão for superior;
+ *  - MANIFESTO? / INVENTARIO? -> respondem com o que está guardado;
+ *  - POSSE? -> SHA-256(nonce || bytes[inicio, inicio+comprimento)).
  *
  * Eventos em eventos-<id>.txt:
- *   LIGADO, DESLIGADO, RELIGAR <ms>, STORE, QUOTA, ERRO (e ARRANQUE).
+ *   ARRANQUE, LIGADO, DESLIGADO, RELIGAR <ms>, STORE, REMOVIDO, MANIFESTO, QUOTA, ERRO.
  */
 public final class ReplicaService {
 
@@ -53,6 +54,7 @@ public final class ReplicaService {
     private final String token;                 // null => OLA;<id> (já registada)
     private final KeyPair chaves;
     private final Armazem armazem;
+    private final ManifestoLocal manifesto;
     private final EventosReplica eventos;
 
     private final HttpClient http = HttpClient.newBuilder()
@@ -74,20 +76,22 @@ public final class ReplicaService {
     private final AtomicLong atraso = new AtomicLong(Wire.BACKOFF_MIN_MS);
     private final AtomicBoolean reagendado = new AtomicBoolean(false);
     private final CountDownLatch terminado = new CountDownLatch(1);
+    private final AtomicLong pedidosEspontaneos = new AtomicLong();
 
     private volatile WebSocket webSocket;
     private volatile SessaoEnvio envio;
     private volatile boolean ligado;
     private volatile boolean parado;
 
-    ReplicaService(String id, URI url, long quota, String token,
-                   KeyPair chaves, Armazem armazem, EventosReplica eventos) {
+    ReplicaService(String id, URI url, long quota, String token, KeyPair chaves,
+                   Armazem armazem, ManifestoLocal manifesto, EventosReplica eventos) {
         this.id = id;
         this.url = url;
         this.quota = quota;
         this.token = token;
         this.chaves = chaves;
         this.armazem = armazem;
+        this.manifesto = manifesto;
         this.eventos = eventos;
     }
 
@@ -146,10 +150,12 @@ public final class ReplicaService {
             EventosReplica eventos = new EventosReplica(Path.of("eventos-" + id + ".txt"));
             Chaves.Par par = Chaves.carregarOuCriar(pastaDados);
             Armazem armazem = new Armazem(pastaDados, quota, eventos);
+            ManifestoLocal manifesto = ManifestoLocal.carregar(pastaDados);
 
             eventos.registarEImprimir("ARRANQUE", "id=" + id + " url=" + url + " quota=" + quota
                     + " chaves=" + (par.criado() ? "criadas" : "carregadas")
-                    + " usados=" + armazem.usados() + " chunks=" + armazem.inventario().size());
+                    + " usados=" + armazem.usados() + " chunks=" + armazem.inventario().size()
+                    + " manifesto=v" + manifesto.versao());
 
             if (par.criado() && token == null) {
                 System.err.println("AVISO: chaves novas e sem token. Se este id ainda não está em"
@@ -161,7 +167,7 @@ public final class ReplicaService {
             }
 
             ReplicaService servico = new ReplicaService(id, url, quota, token,
-                    par.chaves(), armazem, eventos);
+                    par.chaves(), armazem, manifesto, eventos);
             Runtime.getRuntime().addShutdownHook(new Thread(servico::fechar, "tpf-replica-shutdown"));
             servico.arrancar();
             servico.aguardar();
@@ -175,12 +181,13 @@ public final class ReplicaService {
     }
 
     private void arrancar() {
-        // Heartbeat periódico: só é enviado enquanto a ligação estiver aberta.
+        // Heartbeat periódico: só enquanto a ligação estiver aberta.
+        // Leva a versão do manifesto guardada (exigida pelo formato do E2-04).
         agendador.scheduleAtFixedRate(() -> {
             if (!ligado || parado) return;
             try {
                 enviar(Wire.pub(Wire.TOPICO_LIDER,
-                        Wire.hb(id, armazem.usados(), quota)));
+                        Wire.hb(id, armazem.usados(), quota, (int) manifesto.versao())));
             } catch (RuntimeException e) {
                 eventos.registarEImprimir("ERRO", "heartbeat: " + e.getMessage());
             }
@@ -217,9 +224,9 @@ public final class ReplicaService {
     }
 
     /**
-     * Backoff exponencial 1 s -> 30 s. Uma ligação bem-sucedida (onOpen) repõe
-     * o atraso em BACKOFF_MIN_MS. A flag `reagendado` garante que onClose e
-     * onError não originam duas ligações em paralelo.
+     * Backoff exponencial 1 s -> 30 s. Uma ligação bem-sucedida (onOpen) repõe o
+     * atraso em BACKOFF_MIN_MS. `reagendado` garante que onClose e onError não
+     * originam duas ligações em paralelo.
      */
     private void programarReligacao() {
         if (parado) return;
@@ -288,7 +295,7 @@ public final class ReplicaService {
         return atual;
     }
 
-    /** Mensagem legível mesmo quando a exceção raiz não tem mensagem (ex.: ConnectException). */
+    /** Mensagem legível mesmo quando a exceção raiz não tem mensagem. */
     private static String mensagem(Throwable t) {
         Throwable r = raiz(t);
         String m = r.getMessage();
@@ -329,11 +336,13 @@ public final class ReplicaService {
             enviar(Wire.sub(Wire.topicReplica(id)));
             enviar(Wire.sub(Wire.TOPICO_CTL));
 
-            // O inventário completo e o primeiro heartbeat vão depois da PROVA.
+            // Inventário espontâneo (o <pedido> é local: o líder trata qualquer
+            // inventário como inventário, o pedido só serve para INVENTARIO?).
             enviar(Wire.pub(Wire.TOPICO_LIDER,
-                    Wire.inventario(id, armazem.inventario())));
+                    Wire.inventario(id, "esp-" + pedidosEspontaneos.incrementAndGet(),
+                            armazem.inventario())));
             enviar(Wire.pub(Wire.TOPICO_LIDER,
-                    Wire.hb(id, armazem.usados(), quota)));
+                    Wire.hb(id, armazem.usados(), quota, (int) manifesto.versao())));
 
         } catch (GeneralSecurityException | IOException e) {
             eventos.registarEImprimir("ERRO", "não foi possível responder ao desafio: "
@@ -342,27 +351,42 @@ public final class ReplicaService {
     }
 
     private void tratarPub(Wire.Pub pub) {
-        if (!pub.topico().equals(Wire.topicReplica(id))) {
-            if (pub.topico().equals(Wire.TOPICO_CTL)) {
-                // Difusão futura (INVENTARIO? / MANIFESTO?). Neste sprint não há ações.
-                return;
-            }
-            eventos.registarEImprimir("ERRO",
-                    "PUB para o tópico de outra réplica: " + pub.topico());
-            return;
-        }
-
         try {
-            if (!"STORE".equals(Wire.tipo(pub.mensagem()))) {
-                eventos.registarEImprimir("ERRO",
-                        "mensagem inesperada no tópico privado: " + Wire.tipo(pub.mensagem()));
+            if (pub.topico().equals(Wire.topicReplica(id))) {
+                switch (Wire.tipo(pub.mensagem())) {
+                    case "STORE" -> tratarStore(Wire.Store.decode(pub.mensagem()));
+                    case "FETCH" -> tratarFetch(Wire.Fetch.decode(pub.mensagem()));
+                    case "DELETE" -> tratarDelete(Wire.Delete.decode(pub.mensagem()));
+                    case "MANIFESTO" -> tratarManifesto(Wire.Manifesto.decode(pub.mensagem()));
+                    case "MANIFESTO?" -> tratarManifestoPedido(Wire.ManifestoPedido.decode(pub.mensagem()));
+                    case "INVENTARIO?" -> tratarInventarioPedido(Wire.InventarioPedido.decode(pub.mensagem()));
+                    case "POSSE?" -> tratarPosse(Wire.PossePedido.decode(pub.mensagem()));
+                    default -> eventos.registarEImprimir("ERRO",
+                            "mensagem inesperada no tópico privado: " + Wire.tipo(pub.mensagem()));
+                }
                 return;
             }
-            tratarStore(Wire.Store.decode(pub.mensagem()));
+
+            if (pub.topico().equals(Wire.TOPICO_CTL)) {
+                switch (Wire.tipo(pub.mensagem())) {
+                    case "MANIFESTO?" -> tratarManifestoPedido(Wire.ManifestoPedido.decode(pub.mensagem()));
+                    case "INVENTARIO?" -> tratarInventarioPedido(Wire.InventarioPedido.decode(pub.mensagem()));
+                    default -> eventos.registarEImprimir("ERRO",
+                            "difusão inesperada em " + Wire.TOPICO_CTL + ": " + Wire.tipo(pub.mensagem()));
+                }
+                return;
+            }
+
+            eventos.registarEImprimir("ERRO", "PUB para o tópico de outra réplica: " + pub.topico());
+
         } catch (Wire.FormatoInvalido e) {
-            eventos.registarEImprimir("ERRO", "STORE inválido: " + e.getMessage());
+            eventos.registarEImprimir("ERRO", "mensagem inválida do líder: " + e.getMessage());
         }
     }
+
+    // ------------------------------------------------------------------
+    // STORE / FETCH / DELETE
+    // ------------------------------------------------------------------
 
     private void tratarStore(Wire.Store store) {
         byte[] hdr;
@@ -371,16 +395,118 @@ public final class ReplicaService {
             hdr = Base64.getDecoder().decode(store.hdrB64());
             bin = Base64.getDecoder().decode(store.binB64());
         } catch (IllegalArgumentException e) {
-            eventos.registarEImprimir("ERRO",
-                    "STORE com Base64 inválido para " + store.chunkId());
+            eventos.registarEImprimir("ERRO", "STORE com Base64 inválido para " + store.chunkId());
             return;
         }
 
         Armazem.Rececao r = armazem.receber(store.chunkId(), hdr, bin);
         if (r.resultado() == Armazem.Resultado.OK) {
             // SÓ DEPOIS de os ficheiros estarem duráveis se publica o ACK.
+            enviar(Wire.pub(Wire.TOPICO_LIDER, Wire.ack(id, store.chunkId(), r.sha256())));
+        }
+    }
+
+    /**
+     * FETCH: responde DATA com o texto cifrado e o cabeçalho público. Se o chunk
+     * não existir, NÃO responde — o líder esgota o prazo e tenta outra réplica.
+     * A réplica não verifica nem corrige o conteúdo: isso é trabalho do líder.
+     */
+    private void tratarFetch(Wire.Fetch fetch) {
+        try {
+            Armazem.Par par = armazem.ler(fetch.chunkId());
+
+            // O .hdr é metadado público (keyVersion;salt;nonce): interpretá-lo
+            // não expõe nada e é o que permite preencher os campos do DATA.
+            String[] h = new String(par.hdr(), StandardCharsets.UTF_8).trim().split(";", -1);
+            if (h.length != 3) {
+                eventos.registarEImprimir("ERRO", "cabeçalho inválido de " + fetch.chunkId());
+                return;
+            }
+            int versaoChave = Integer.parseInt(h[0].trim());
+
             enviar(Wire.pub(Wire.TOPICO_LIDER,
-                    Wire.ack(id, store.chunkId(), r.sha256())));
+                    Wire.data(id, fetch.pedido(), fetch.chunkId(), versaoChave,
+                            h[1].trim(), h[2].trim(),
+                            Base64.getEncoder().encodeToString(par.bin()))));
+
+            eventos.registarEImprimir("FETCH", "chunkId=" + fetch.chunkId()
+                    + " bytes=" + par.bin().length);
+
+        } catch (IOException | IllegalArgumentException e) {
+            eventos.registarEImprimir("ERRO", "FETCH " + fetch.chunkId() + ": " + e.getMessage());
+        }
+    }
+
+    /** DELETE: apaga .bin e .hdr, atualiza os usados e regista REMOVIDO. */
+    private void tratarDelete(Wire.Delete delete) {
+        try {
+            if (!armazem.apagar(delete.chunkId())) {
+                eventos.registarEImprimir("ERRO", "DELETE " + delete.chunkId()
+                        + ": o chunk não existia");
+            }
+        } catch (IOException e) {
+            eventos.registarEImprimir("ERRO", "DELETE " + delete.chunkId() + ": " + e.getMessage());
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // MANIFESTO
+    // ------------------------------------------------------------------
+
+    /** MANIFESTO vindo do líder: guarda apenas se a versão for superior à guardada. */
+    private void tratarManifesto(Wire.Manifesto m) {
+        try {
+            if (!manifesto.guardar(m)) return;      // versão igual ou inferior: ignorado
+            eventos.registarEImprimir("MANIFESTO", "v" + m.versao() + " chunkId=" + m.chunkId());
+            // Anuncia já a nova versão, sem esperar pelo próximo heartbeat.
+            enviar(Wire.pub(Wire.TOPICO_LIDER,
+                    Wire.hb(id, armazem.usados(), quota, (int) manifesto.versao())));
+        } catch (IOException e) {
+            eventos.registarEImprimir("ERRO", "MANIFESTO v" + m.versao() + ": " + e.getMessage());
+        }
+    }
+
+    /** MANIFESTO?: repete o manifesto guardado (bytes opacos, sem decifrar). */
+    private void tratarManifestoPedido(Wire.ManifestoPedido pedido) {
+        try {
+            Wire.Manifesto m = manifesto.mensagem();
+            if (m == null) return;                  // quem não tem manifesto não responde
+            enviar(Wire.pub(Wire.TOPICO_LIDER, m.encode()));
+        } catch (IOException e) {
+            eventos.registarEImprimir("ERRO", "MANIFESTO? " + pedido.pedido() + ": " + e.getMessage());
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // INVENTARIO? / POSSE?
+    // ------------------------------------------------------------------
+
+    private void tratarInventarioPedido(Wire.InventarioPedido pedido) {
+        try {
+            enviar(Wire.pub(Wire.TOPICO_LIDER,
+                    Wire.inventario(id, pedido.pedido(), armazem.inventario())));
+        } catch (IOException e) {
+            eventos.registarEImprimir("ERRO", "INVENTARIO? " + pedido.pedido() + ": " + e.getMessage());
+        }
+    }
+
+    /** POSSE?: SHA-256(nonce || bytes[inicio, inicio+comprimento)). */
+    private void tratarPosse(Wire.PossePedido pedido) {
+        try {
+            byte[] bytes = armazem.lerIntervalo(pedido.chunkId(), pedido.inicio(),
+                    pedido.comprimento());
+            byte[] nonce = Base64.getDecoder().decode(pedido.nonceB64());
+
+            byte[] alvo = new byte[nonce.length + bytes.length];
+            System.arraycopy(nonce, 0, alvo, 0, nonce.length);
+            System.arraycopy(bytes, 0, alvo, nonce.length, bytes.length);
+
+            enviar(Wire.pub(Wire.TOPICO_LIDER,
+                    Wire.posse(id, pedido.pedido(), Armazem.sha256Hex(alvo))));
+
+        } catch (IOException | IllegalArgumentException e) {
+            // Sem resposta: o líder conta como POSSE_FALHOU ao fim do prazo.
+            eventos.registarEImprimir("ERRO", "POSSE? " + pedido.chunkId() + ": " + e.getMessage());
         }
     }
 
@@ -459,10 +585,9 @@ public final class ReplicaService {
     }
 
     /**
-     * Fila de saída com uma única thread: o JDK só permite um sendText
-     * pendente de cada vez e a ordem (PROVA, SUB, PUB) tem de ser preservada.
-     * A thread não pode ser a do Listener, para o join() não bloquear o
-     * seletor que completa os envios.
+     * Fila de saída com uma única thread: o JDK só permite um sendText pendente
+     * de cada vez e a ordem (PROVA, SUB, PUB) tem de ser preservada. A thread não
+     * pode ser a do Listener, para o join() não bloquear o seletor.
      */
     private static final class SessaoEnvio {
         private final BlockingQueue<String> fila = new LinkedBlockingQueue<>();
