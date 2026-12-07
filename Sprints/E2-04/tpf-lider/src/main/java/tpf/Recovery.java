@@ -106,8 +106,18 @@ public final class Recovery {
      * apagarem o que ainda não está no catálogo reconstruído.
      */
     public void onInventario(Wire.Inventario inv) {
-        if (inv == null || !aRecolherInventario) return;
-        if (pedidoInventario == null || !inv.pedido().equals(pedidoInventario)) return;
+        if (inv == null) return;
+        String esperado = pedidoInventario;
+        if (!aRecolherInventario || esperado == null) return;   // fora da janela: ignora em silêncio
+
+        if (!inv.pedido().equals(esperado)) {
+            // Espontâneo (esp-…) ou de outro pedido: NÃO entra no catálogo.
+            eventos.registar("INVENTARIO", inv.replica() + " descartado: pedido "
+                    + inv.pedido() + " != " + esperado);
+            return;
+        }
+
+        eventos.registar("INVENTARIO", inv.replica() + " retido: pedido " + inv.pedido());
         synchronized (inventariosRecebidos) { inventariosRecebidos.add(inv); }
     }
 
@@ -240,6 +250,17 @@ public final class Recovery {
             if (aplicarInventario != null) {
                 aplicarInventario.accept(inv.replica(), inv.chunkIds());
             }
+
+            // Verificação do EFEITO, não da chamada: quantas das cópias anunciadas
+            // ficaram de facto registadas no catálogo. Se o callback tiver falhado
+            // numa escrita, o Catalog reverteu a alteração e o ERRO correspondente
+            // está no diário — logo o rácio abaixo vem mais baixo.
+            int confirmadas = 0;
+            for (String id : inv.chunkIds()) {
+                if (catalogo.copias(id).contains(inv.replica())) confirmadas++;
+            }
+            eventos.registar("INVENTARIO", inv.replica() + " aplicado: " + confirmadas
+                    + "/" + inv.chunkIds().size() + " cópias confirmadas no catálogo");
         }
         eventos.registar("INVENTARIO", recebidosInventario.size() + " inventários aplicados ("
                 + difusoesInventario + " difusões)");

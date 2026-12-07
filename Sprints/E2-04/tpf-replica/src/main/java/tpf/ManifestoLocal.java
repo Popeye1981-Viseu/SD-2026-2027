@@ -72,8 +72,15 @@ public final class ManifestoLocal {
     public synchronized long versao() { return versao; }
 
     /** Guarda o manifesto se a versão for superior à guardada. Devolve true se guardou. */
+    /** Guarda o manifesto se a versão for superior à guardada. Devolve true se guardou. */
     public synchronized boolean guardar(Wire.Manifesto m) throws IOException {
         if (m == null || m.versao() <= versao) return false;
+
+        // O par anterior é guardado para poder ser reposto se a segunda escrita falhar:
+        // sem isto, um erro no .hdr deixaria a réplica sem manifesto nenhum.
+        byte[] binAnterior = Files.exists(bin) ? Files.readAllBytes(bin) : null;
+        String hdrAnterior = Files.exists(hdr)
+                ? Files.readString(hdr, StandardCharsets.UTF_8) : null;
 
         escreverAtomico(bin, Base64.getDecoder().decode(m.dadosB64()));
 
@@ -82,13 +89,55 @@ public final class ManifestoLocal {
         try {
             escreverAtomico(hdr, linha.getBytes(StandardCharsets.UTF_8));
         } catch (IOException e) {
-            Files.deleteIfExists(bin);      // rollback: sem .hdr não há manifesto servível
-            throw e;
+            reporParAnterior(binAnterior, hdrAnterior, e);
+            throw e;                     // a falha do rollback vai em getSuppressed()
         }
-        Fs.sincronizarPasta(pasta);
 
+        Fs.sincronizarPasta(pasta);
         versao = m.versao();
         return true;
+    }
+
+    /**
+     * Repõe o par anterior ao manifesto. As duas reposições são tentadas
+     * independentemente — uma falha no .bin não impede a do .hdr, para não deixar
+     * o par meio reposto.
+     *
+     * Se alguma falhar, o estado em disco é desconhecido: a versão passa a 0 (a
+     * réplica deixa de anunciar uma versão que pode não ter) e a falha é anexada
+     * como suprimida à exceção original, para não ficar escondida do chamador.
+     */
+    private void reporParAnterior(byte[] binAnterior, String hdrAnterior, IOException causa) {
+        IOException falha = null;
+
+        try {
+            if (binAnterior != null) {
+                escreverAtomico(bin, binAnterior);
+            } else {
+                Files.deleteIfExists(bin);
+            }
+        } catch (IOException e) {
+            falha = e;
+        }
+
+        try {
+            if (hdrAnterior != null) {
+                escreverAtomico(hdr, hdrAnterior.getBytes(StandardCharsets.UTF_8));
+            } else {
+                Files.deleteIfExists(hdr);
+            }
+        } catch (IOException e) {
+            if (falha == null) falha = e;
+            else falha.addSuppressed(e);
+        }
+
+        if (falha != null) {
+            versao = 0;                              // disco inconsistente: não anunciar versão
+            causa.addSuppressed(falha);              // deixa de ser silencioso
+            System.err.println("ERRO: reposição do manifesto anterior falhou em "
+                    + pasta.toAbsolutePath() + ": " + falha.getMessage()
+                    + "; versão reposta a 0 (o próximo arranque revalida o par)");
+        }
     }
 
     /** Manifesto guardado, reconstruído para responder a MANIFESTO?. Null se não existir. */

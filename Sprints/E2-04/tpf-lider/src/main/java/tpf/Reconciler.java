@@ -7,8 +7,11 @@ import java.security.SecureRandom;
 import java.util.ArrayList;
 import java.util.Base64;
 import java.util.Comparator;
+import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Executors;
@@ -30,10 +33,16 @@ import java.util.function.IntSupplier;
  * SUBREPLICADO.
  *
  * A reparação usa `selados/` quando os bytes lá estão e, quando não estão,
- * pede-os por FETCH a uma réplica viva — sempre com o hash verificado antes de
+ * pede-os por FETCH a uma réplica viva, sempre com o hash verificado antes de
  * serem reenviados (Recovery.pedirCifrado). O STORE da reparação entra pelo
  * caminho da E2-03 (LeaderBot.enviarReparacao), para que o ACK seja validado e a
  * cópia passe a constar do catálogo.
+ *
+ * DELETE vs REMOVIDO: o protocolo não tem ACK para DELETE, logo o envio da ordem
+ * (evento DELETE) não prova que a réplica apagou. O evento REMOVIDO só é emitido
+ * quando um INVENTARIO posterior dessa réplica deixa de anunciar o chunk, isto é,
+ * quando a remoção está confirmada. As ordens pendentes vivem em
+ * `delecoesPendentes` (chunkId -> réplicas).
  *
  * Concorrência: corre numa thread própria e só toca em estruturas sincronizadas
  * (Catalog, ReplicaRegistry) e em Pedidos, cuja espera acontece FORA dos locks do
@@ -73,6 +82,9 @@ public final class Reconciler {
     private final SecureRandom rng = new SecureRandom();
 
     private final ScheduledExecutorService agendador;
+
+    /** DELETE entregues mas ainda não confirmados por inventário: chunkId -> réplicas. */
+    private final Map<String, Set<String>> delecoesPendentes = new HashMap<>();
 
     private volatile boolean fechado;
     private long ultimaPublicacao;
@@ -262,13 +274,10 @@ public final class Reconciler {
 
             for (int i = 0; i < excesso; i++) {
                 String alvo = copias.get(i);
-                if (publicar(Wire.topicReplica(alvo), new Wire.Delete(e.chunkId()).encode()) <= 0) {
-                    registar("ERRO", "DELETE " + e.chunkId() + " -> " + alvo
-                            + ": nenhuma ligação subscrita");
-                    continue;
+                // O catálogo só perde a cópia se a ordem de apagar tiver sido entregue.
+                if (enviarDelete(e.chunkId(), alvo)) {
+                    catalogo.removerReplica(e.chunkId(), alvo);
                 }
-                catalogo.removerReplica(e.chunkId(), alvo);
-                registar("REMOVIDO", e.chunkId() + " " + alvo);
             }
         }
     }
@@ -372,12 +381,11 @@ public final class Reconciler {
 
     /**
      * Aplica um inventário: acrescenta cópias de chunks conhecidos que ainda não
-     * estavam registadas e manda apagar os chunks que o catálogo não conhece.
-     * Regista REGRESSO quando a réplica estava MORTA (ensaio 11(a)).
+     * estavam registadas, manda apagar os chunks que o catálogo não conhece e
+     * confirma as ordens de apagar anteriores.
      *
      * Com o catálogo VAZIO não se apaga nada: nesse instante não há forma de
-     * distinguir "chunk desconhecido" de "chunk ainda não recuperado", e apagar
-     * destruiria os dados que a recuperação total ia ler.
+     * distinguir "chunk desconhecido" de "chunk ainda não recuperado".
      */
     public synchronized void onInventario(String replica, List<String> chunkIds) {
         if (replica == null || chunkIds == null) return;
@@ -395,15 +403,63 @@ public final class Reconciler {
                     }
                 } else if (semCatalogo) {
                     registar("INVENTARIO", id + " " + replica + " ignorado (catálogo vazio)");
-                } else if (publicar(Wire.topicReplica(replica), new Wire.Delete(id).encode()) > 0) {
-                    registar("REMOVIDO", id + " " + replica + " (desconhecido no catálogo)");
+                } else {
+                    enviarDelete(id, replica);
                 }
             } catch (IOException e) {
                 registar("ERRO", "inventário de " + replica + ": " + e.getMessage());
             }
         }
 
+        // (3) CONFIRMAÇÃO: as ordens de apagar pendentes que esta réplica já não
+        //     anuncia passam a REMOVIDO; as que ainda anuncia continuam pendentes.
+        confirmarDelecoes(replica, new HashSet<>(chunkIds));
+
         if (estavaMorta) registar("REGRESSO", replica);
+    }
+
+    // ------------------------------------------------------------------
+    // DELETE / REMOVIDO
+    // ------------------------------------------------------------------
+
+    /**
+     * Envia DELETE e regista o ENVIO (evento DELETE). Não afirma que a réplica
+     * apagou — isso só é sabido quando um inventário posterior deixar de anunciar
+     * o chunk (ver {@link #confirmarDelecoes}).
+     */
+    private boolean enviarDelete(String chunkId, String replica) {
+        if (publicar(Wire.topicReplica(replica), new Wire.Delete(chunkId).encode()) <= 0) {
+            registar("ERRO", "DELETE " + chunkId + " -> " + replica + ": nenhuma ligação subscrita");
+            return false;
+        }
+
+        registar("DELETE", chunkId + " -> " + replica);
+        synchronized (delecoesPendentes) {
+            delecoesPendentes.computeIfAbsent(chunkId, k -> new LinkedHashSet<>()).add(replica);
+        }
+        return true;
+    }
+
+    /**
+     * Uma cópia cujo DELETE foi entregue e que já não consta do inventário desta
+     * réplica foi removida: emite REMOVIDO e fecha a pendência.
+     */
+    private void confirmarDelecoes(String replica, Set<String> inventario) {
+        List<String> confirmadas = new ArrayList<>();
+
+        synchronized (delecoesPendentes) {
+            for (Map.Entry<String, Set<String>> e : delecoesPendentes.entrySet()) {
+                if (!e.getValue().contains(replica)) continue;
+                if (inventario.contains(e.getKey())) continue;    // ainda lá está
+                confirmadas.add(e.getKey());
+                e.getValue().remove(replica);
+            }
+            delecoesPendentes.values().removeIf(Set::isEmpty);
+        }
+
+        for (String chunkId : confirmadas) {
+            registar("REMOVIDO", chunkId + " " + replica + " (confirmado por inventário)");
+        }
     }
 
     // ------------------------------------------------------------------
