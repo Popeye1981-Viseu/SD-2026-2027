@@ -916,6 +916,23 @@ Suspender e retomar processos, para os ensaios 11(c) e Falha 4: em Linux/macOS `
 `pssuspend <pid>` e `pssuspend -r <pid>` (Sysinternals) e `taskkill /F /PID <pid>` para a
 falha definitiva.
 
+### 15.4. Testes automatizados do E2-04
+
+```bash
+cd tpf-lider   && mvn -q test
+cd tpf-replica && mvn -q test
+```
+
+| Classe | O que fixa |
+| --- | --- |
+| `WireMensagensTest` | `HB` com 5 campos: `versaoManifesto` aceita `0` (réplica sem manifesto) e rejeita negativos, não numéricos, campo vazio e valores acima de `Integer.MAX_VALUE`; `INVENTARIO` com `<pedido>` e `<n>` coerente com a lista |
+| `ReplicaRegistryTest` | transições `VIVA`/`SUSPEITA`/`MORTA`, `reserveAndChoose` atómico entre duas threads, `confirmarReserva`/`libertar` |
+| `LeaderBotReplicacaoTest` | `STORE`/`ACK`, as três rejeições de `ACK`, quórum de durabilidade, nova ronda após `ACK_TIMEOUT_MS` |
+| `LeaderBotHubIntegracaoTest` | caminho completo `OLA → PROVA → SUB → STORE → ACK` através do hub, sem rede |
+| `PubSubHubTest` | máquina `NOVA → DESAFIADA → AUTENTICADA`, tokens de uso único, autorização de tópicos |
+| `WireTest` (réplica) | `DATA`, `MANIFESTO`, `POSSE` e descodificação de `FETCH`/`DELETE`/`POSSE?`/`MANIFESTO?`/`INVENTARIO?` |
+| `ArmazemTest` / `ManifestoLocalTest` | manifesto excluído de `usados` e do inventário; só aceita versões superiores; par `.bin`/`.hdr` validado no arranque |
+
 ## 16. Questões de reflexão
 
 1. **Porque é o catálogo, e não as réplicas, que torna os dados recuperáveis?** As réplicas
