@@ -113,4 +113,13 @@ class WireMensagensTest {
         assertEquals("tpf-ctl", Wire.TOPICO_CTL);
         assertEquals("tpf-r-abc", Wire.topicReplica("abc"));
     }
+
+    @Test
+    void versoesNegativasNaoNumericasEForaDoIntervaloSaoRejeitadas() {
+        assertThrows(Wire.FormatoInvalido.class, () -> Wire.Hb.decode("HB;r1;1;2;-1"));
+        assertThrows(Wire.FormatoInvalido.class, () -> Wire.Hb.decode("HB;r1;1;2;abc"));
+        assertThrows(Wire.FormatoInvalido.class, () -> Wire.Hb.decode("HB;r1;1;2;"));
+        // Acima de Integer.MAX_VALUE: é o limite que o inteiroNaoNegativoInt tem de travar.
+        assertThrows(Wire.FormatoInvalido.class, () -> Wire.Hb.decode("HB;r1;1;2;99999999999"));
+    }
 }
