@@ -131,16 +131,36 @@ public final class Recovery {
     public Resumo recuperarTudo() throws IOException {
         String pedido = pedidos.novo(Pedidos.Tipo.INVENTARIO);
 
-        // 1. Recolher manifestos
+        // 1. Recolher manifestos.
+        //    O MANIFESTO? é REPUBLICADO durante a janela: quando o líder abre o hub
+        //    nenhuma réplica está ainda subscrita em tpf-ctl (a subscrição acontece
+        //    depois da autenticação), pelo que uma única difusão imediata não
+        //    alcançaria ninguém.
         synchronized (manifestosRecebidos) { manifestosRecebidos.clear(); }
         aRecolher = true;
-        publicar(Wire.TOPICO_CTL, new Wire.ManifestoPedido(pedido).encode());
-        try {
-            Thread.sleep(Wire.ESPERA_MANIFESTO_MS);
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
+
+        String pedidoManifesto = "m-" + System.nanoTime();
+        long fim = System.currentTimeMillis() + Wire.ESPERA_MANIFESTO_MS;
+        int difusoes = 0;
+        int alcancadas = 0;
+
+        while (System.currentTimeMillis() < fim) {
+            alcancadas += publicar(Wire.TOPICO_CTL,
+                    new Wire.ManifestoPedido(pedidoManifesto).encode());
+            difusoes++;
+            try {
+                Thread.sleep(1_000);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                break;
+            }
         }
         aRecolher = false;
+
+        if (alcancadas == 0) {
+            eventos.registar("ERRO", "recuperação total: nenhuma réplica subscrita em "
+                    + Wire.TOPICO_CTL + " após " + difusoes + " difusões");
+        }
 
         // Cópia MUTÁVEL: List.copyOf devolve uma lista imutável e o sort rebentava.
         List<Wire.Manifesto> recebidos;

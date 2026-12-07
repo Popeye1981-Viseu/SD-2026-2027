@@ -35,9 +35,9 @@ import java.util.function.IntSupplier;
  * caminho da E2-03 (LeaderBot.enviarReparacao), para que o ACK seja validado e a
  * cópia passe a constar do catálogo.
  *
- * Concorrência: o reconciliador corre numa thread própria e só toca em
- * estruturas sincronizadas (Catalog, ReplicaRegistry) e em Pedidos, cuja espera
- * acontece FORA dos locks do LeaderBot.
+ * Concorrência: corre numa thread própria e só toca em estruturas sincronizadas
+ * (Catalog, ReplicaRegistry) e em Pedidos, cuja espera acontece FORA dos locks do
+ * LeaderBot.
  */
 public final class Reconciler {
 
@@ -204,12 +204,8 @@ public final class Reconciler {
 
     /**
      * Bytes do chunk: `selados/` se lá estiverem e o hash conferir; caso
-     * contrário FETCH a uma réplica viva.
-     *
-     * O `Recovery.pedirCifrado` devolve o par bin+hdr de uma cópia já verificada
-     * (hash do texto cifrado conferido antes de a aceitar), numa única ida à rede
-     * — o `.hdr` vem na mesma resposta `DATA`, pelo que não há duas chamadas nem
-     * risco de o par vir de réplicas diferentes.
+     * contrário FETCH a uma réplica viva, numa única ida à rede
+     * (Recovery.pedirCifrado devolve o par bin+hdr já verificado).
      */
     private Bytes bytesDoChunk(String chunkId) {
         Path pasta = pastaDados.resolve(Sealed.PASTA);
@@ -377,14 +373,18 @@ public final class Reconciler {
     /**
      * Aplica um inventário: acrescenta cópias de chunks conhecidos que ainda não
      * estavam registadas e manda apagar os chunks que o catálogo não conhece.
-     * Registar REGRESSO quando a réplica estava MORTA é o que documenta o ensaio
-     * 11(a) (A regressa com o manifesto v1).
+     * Regista REGRESSO quando a réplica estava MORTA (ensaio 11(a)).
+     *
+     * Com o catálogo VAZIO não se apaga nada: nesse instante não há forma de
+     * distinguir "chunk desconhecido" de "chunk ainda não recuperado", e apagar
+     * destruiria os dados que a recuperação total ia ler.
      */
     public synchronized void onInventario(String replica, List<String> chunkIds) {
         if (replica == null || chunkIds == null) return;
 
         Estado anterior = replicas.estado(replica);
         boolean estavaMorta = anterior == Estado.MORTA;
+        boolean semCatalogo = catalogo.total() == 0;
 
         for (String id : chunkIds) {
             try {
@@ -393,10 +393,10 @@ public final class Reconciler {
                         catalogo.adicionarReplica(id, replica);
                         registar("ACK", id + " " + replica + " (inventário)");
                     }
-                } else {
-                    if (publicar(Wire.topicReplica(replica), new Wire.Delete(id).encode()) > 0) {
-                        registar("REMOVIDO", id + " " + replica + " (desconhecido no catálogo)");
-                    }
+                } else if (semCatalogo) {
+                    registar("INVENTARIO", id + " " + replica + " ignorado (catálogo vazio)");
+                } else if (publicar(Wire.topicReplica(replica), new Wire.Delete(id).encode()) > 0) {
+                    registar("REMOVIDO", id + " " + replica + " (desconhecido no catálogo)");
                 }
             } catch (IOException e) {
                 registar("ERRO", "inventário de " + replica + ": " + e.getMessage());
@@ -414,10 +414,7 @@ public final class Reconciler {
     private Set<String> mortas() {
         Set<String> out = new HashSet<>();
         for (ReplicaRegistry.ReplicaInfo info : replicas.listar()) {
-            boolean morta = Falhas.ativa(4)
-                    ? info.estado() != Estado.VIVA          // Falha 4: SUSPEITA conta como perdida
-                    : info.estado() == Estado.MORTA;
-            if (morta) out.add(info.id());
+            if (info.estado() == Estado.MORTA) out.add(info.id());
         }
         return out;
     }
