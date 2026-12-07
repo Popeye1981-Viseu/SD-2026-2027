@@ -257,7 +257,7 @@ class PubSubHubTest {
 
         CanalFalso antes2 = new CanalFalso();
         PubSubHub.Ligacao l2 = c.hub().novaLigacao(antes2);
-        c.hub().processar(l2, "PUB;tpf-lider;HB;r1;0;1");
+        c.hub().processar(l2, "PUB;tpf-lider;HB;r1;0;1;1");
         assertTrue(antes2.fechada);
 
         // PROVA sem desafio.
@@ -307,10 +307,10 @@ class PubSubHubTest {
 
         // Publicar em tpf-lider é entregue ao líder com o id autenticado.
         c.recebidas().clear();
-        c.hub().processar(l, "PUB;tpf-lider;HB;r1;10;1000");
+        c.hub().processar(l, "PUB;tpf-lider;HB;r1;10;1000;1");
         assertEquals(1, c.recebidas().size());
         assertEquals("r1", c.recebidas().get(0)[0]);
-        assertEquals("HB;r1;10;1000", c.recebidas().get(0)[1]);
+        assertEquals("HB;r1;10;1000;1", c.recebidas().get(0)[1]);
     }
 
     @Test

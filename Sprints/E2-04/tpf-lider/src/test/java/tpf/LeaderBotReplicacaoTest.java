@@ -17,11 +17,11 @@ import java.util.function.BooleanSupplier;
 import static org.junit.jupiter.api.Assertions.*;
 
 /**
- * Caminho de escrita replicada (E2-03, objetivo 7): STORE, validação de ACK,
- * quórum de durabilidade, rejeições e nova ronda após ACK_TIMEOUT_MS.
+ * Caminho de escrita replicada: STORE, validação de ACK, quórum de
+ * durabilidade, rejeições e nova ronda após ACK_TIMEOUT_MS.
  *
  * Não usa Discord nem rede: o publicador é injetado e as mensagens que o líder
- * enviaria ao hub são capturadas.
+ * enviaria ao hub são capturadas. O HB tem cinco campos desde o E2-04.
  */
 class LeaderBotReplicacaoTest {
 
@@ -57,7 +57,7 @@ class LeaderBotReplicacaoTest {
 
         for (String id : replicas) {
             registry.autenticada(id);
-            registry.onHeartbeat(new Wire.Hb(id, 0, 10 * MB), 1_000);
+            registry.onHeartbeat(new Wire.Hb(id, 0, 10 * MB, 1), 1_000);
         }
 
         Ambiente a = new Ambiente();
@@ -108,7 +108,7 @@ class LeaderBotReplicacaoTest {
         Ambiente a = ambiente(pasta, 10_000, 3, List.of("a", "b", "c", "d"));
 
         // "d" tem quota 0: nunca é escolhida, mas existe no registo.
-        a.registry.onHeartbeat(new Wire.Hb("d", 0, 0), 1_000);
+        a.registry.onHeartbeat(new Wire.Hb("d", 0, 0, 1), 1_000);
 
         // Um registo grande provoca a selagem e a colocação imediata.
         a.lider.registar("ana", "arquivo", "x".repeat(5_000));
@@ -292,7 +292,7 @@ class LeaderBotReplicacaoTest {
     @Test
     void hbDeOutroIdEhIgnorado(@TempDir Path pasta) throws Exception {
         Ambiente a = ambiente(pasta, 10_000, 3, List.of("a"));
-        a.lider.receberDoHub("a", new Wire.Hb("b", 0, 1_000_000).encode());
+        a.lider.receberDoHub("a", new Wire.Hb("b", 0, 1_000_000, 1).encode());
         assertNull(a.registry.info("b"));
         assertTrue(diarioAtualizado(pasta).contains("HB de a com id de outra réplica"));
         a.lider.fechar();

@@ -53,6 +53,9 @@ import java.util.regex.Pattern;
  *  - VALIDAR ANTES DE ALTERAR: nenhum ficheiro é cortado antes de as suas linhas
  *    completas serem validadas. Corrupção nunca deixa marcas da nossa passagem.
  *
+ * E2-04: acrescenta `reescrever(List<Registo>)`, usada pela recuperação total para
+ * substituir o log inteiro a partir das réplicas e retomar a numeração no LSN seguinte.
+ *
  * Assunção documentada no README: o append local tem semântica de prefixo
  * (o conteúdo em disco é sempre um prefixo do que foi escrito).
  */
@@ -899,6 +902,60 @@ public final class LogRegistos implements AutoCloseable {
     }
 
     /**
+     * Substitui TODO o conteúdo de `registos.log` (E2-04, recuperação total).
+     *
+     * Os LSN têm de ser 1..N contíguos, pela ordem da lista. A operação usa o mesmo
+     * canal (aberto em APPEND sobre o ficheiro truncado) e termina com um `fsync`:
+     * ou fica tudo, ou não fica nada de novo. `ultimoLsn` passa a N, pelo que a
+     * numeração retoma em N+1 — o que garante a continuidade exigida pelo enunciado.
+     *
+     * A lista é escrita em duas passagens lógicas: primeiro valida-se a sequência
+     * (sem tocar no ficheiro) e só depois se trunca e escreve. Assim, uma lista
+     * inválida não destrói o log que lá estava.
+     *
+     * @throws IOException se a sequência for inválida ou se a escrita falhar. Neste
+     *         caso a instância entra em fail-stop se o rollback também falhar, tal
+     *         como em {@link #acrescentarRegisto}.
+     */
+    public synchronized void reescrever(List<Registo> registos) throws IOException {
+        verificarNaoBloqueado();
+        if (registos == null) throw new IllegalArgumentException("lista de registos nula");
+
+        // 1. VALIDAR antes de alterar: a sequência tem de ser 1..N, sem lacunas.
+        long esperado = 0;
+        for (Registo r : registos) {
+            if (r.lsn() != esperado + 1) {
+                throw new IOException("recuperação impossível: esperava o LSN " + (esperado + 1)
+                        + " mas recebi " + r.lsn() + " (a lista tem de ser 1..N pela ordem dos LSN)");
+            }
+            esperado = r.lsn();
+        }
+
+        // 2. Substituir. truncar(0) + fsync garante que o conteúdo antigo desaparece
+        //    de forma durável antes de o novo ser escrito.
+        long posicaoInicial = canal.tamanho();
+        try {
+            canal.truncar(0);
+            canal.forcar();
+
+            for (Registo r : registos) {
+                canal.escrever(ByteBuffer.wrap(
+                        formatar(r.lsn(), r.instante(), r.autor(), r.canal(), r.texto())));
+            }
+            canal.forcar();
+        } catch (IOException e) {
+            reporEstadoAnterior(posicaoInicial, e);
+            throw e;
+        }
+
+        ultimoLsn = esperado;
+        if (eventos != null) {
+            eventos.registar("RECUPERADO", "registos.log reescrito: 1-" + esperado
+                    + " (" + registos.size() + " registos)");
+        }
+    }
+
+    /**
      * Tenta repor o ficheiro no estado anterior à escrita falhada.
      *
      * Se o rollback também falhar — na truncagem OU no `force` que a torna
@@ -958,7 +1015,7 @@ public final class LogRegistos implements AutoCloseable {
     }
 
     // ------------------------------------------------------------------
-    // Leitura (reutilizável por /recuperar no próximo sprint)
+    // Leitura
     // ------------------------------------------------------------------
 
     /** Registos válidos do ficheiro; uma cauda sem '\n' é ignorada (não truncada). */

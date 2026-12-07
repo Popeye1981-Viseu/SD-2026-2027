@@ -10,21 +10,24 @@ import java.util.Set;
 import java.util.function.LongSupplier;
 
 /**
- * Registo das réplicas conhecidas pelo líder (E2-03, objetivo 5).
+ * Registo das réplicas conhecidas pelo líder.
  *
  * Por réplica guarda o estado ({@link Estado}), a quota e os bytes usados
- * reportados no último heartbeat, os bytes reservados por colocações ainda
- * sem ACK e o instante do último heartbeat (num {@link HeartbeatMonitor}).
+ * reportados no último heartbeat, os bytes reservados por colocações ainda sem
+ * ACK e o instante do último heartbeat (num {@link HeartbeatMonitor}).
  *
  * Invariantes:
  *   livre(r) = quota − usados − reservados
  *   usados  e reservados são sempre >= 0
  *   só réplicas não MORTA são candidatas à colocação
  *
- * A operação crítica é {@link #reserveAndChoose}: a escolha e a soma das
- * reservas acontecem **na mesma secção sincronizada**. Sem isso, dois chunks
- * selados ao mesmo tempo poderiam escolher a mesma réplica com base no mesmo
- * espaço livre e exceder a quota.
+ * {@link #reserveAndChoose} faz a escolha e a soma das reservas na mesma secção
+ * sincronizada; sem isso, dois chunks selados ao mesmo tempo poderiam escolher a
+ * mesma réplica com base no mesmo espaço livre e exceder a quota.
+ *
+ * Falha 1 (-Dtpf.falha=1): a reserva não é registada, pelo que o espaço livre
+ * fica sobrestimado e as quotas podem sobrepor-se — é o que o ArquivoCheck §3
+ * deteta como percentagem acima de 100%.
  */
 public final class ReplicaRegistry {
 
@@ -93,9 +96,9 @@ public final class ReplicaRegistry {
     }
 
     /**
-     * Marca a réplica como autenticada no hub (OLA + PROVA válida). Uma
-     * ligação autenticada prova que a réplica está viva agora, por isso passa
-     * a VIVA e o temporizador de heartbeat é reiniciado.
+     * Marca a réplica como autenticada no hub (OLA + PROVA válida). Uma ligação
+     * autenticada prova que a réplica está viva agora, por isso passa a VIVA e o
+     * temporizador de heartbeat é reiniciado.
      */
     public synchronized void autenticada(String id) {
         Replica r = obterOuCriar(id);
@@ -129,8 +132,8 @@ public final class ReplicaRegistry {
 
     /**
      * Aplica SUSPEITA_MS e MORTA_MS a todas as réplicas. Deve ser chamado
-     * periodicamente pelo líder; {@link #reserveAndChoose} também o chama,
-     * para nunca escolher uma réplica com estado desatualizado.
+     * periodicamente pelo líder; {@link #reserveAndChoose} também o chama, para
+     * nunca escolher uma réplica com estado desatualizado.
      */
     public synchronized void atualizarEstados(long agora) {
         for (Replica r : replicas.values()) {
@@ -157,14 +160,12 @@ public final class ReplicaRegistry {
     // ------------------------------------------------------------------
 
     /**
-     * Escolhe até {@code count} réplicas e reserva {@code tamanho} bytes em
-     * cada uma, tudo dentro da mesma secção sincronizada.
+     * Escolhe até {@code count} réplicas e reserva {@code tamanho} bytes em cada
+     * uma, tudo dentro da mesma secção sincronizada.
      *
-     * Os candidatos são as réplicas que não estão MORTA (VIVA e SUSPEITA
-     * contam: uma réplica SUSPEITA pode voltar a qualquer momento e os seus
-     * chunks continuam válidos) e que têm
-     * {@code livre >= tamanho + MARGEM_BYTES}. As réplicas em {@code exclude}
-     * não são consideradas.
+     * Os candidatos são as réplicas que não estão MORTA (VIVA e SUSPEITA contam)
+     * e que têm {@code livre >= tamanho + MARGEM_BYTES}. As réplicas em
+     * {@code exclude} não são consideradas.
      */
     public synchronized List<String> reserveAndChoose(String chunkId, long tamanho,
                                                       int count, Set<String> exclude) {
@@ -185,19 +186,18 @@ public final class ReplicaRegistry {
         List<String> escolhidas = placement.choose(chunkId, tamanho, count,
                 candidatos, exclude == null ? Set.of() : exclude);
 
-        // A reserva acontece ANTES de devolver: quem chama não pode escolher
-        // e reservar em passos separados sem perder a atomicidade.
+        // A reserva acontece ANTES de devolver: quem chama não pode escolher e
+        // reservar em passos separados sem perder a atomicidade.
         for (String id : escolhidas) {
             Replica r = replicas.get(id);
-            if (r != null) r.reservados += tamanho;
+            if (r != null && !Falhas.ativa(1)) r.reservados += tamanho;   // Falha 1
         }
         return escolhidas;
     }
 
     /**
-     * Converte uma reserva confirmada por ACK em espaço usado. Se a reserva
-     * já tiver sido libertada por timeout (ACK atrasado), o valor é limitado
-     * a zero — os usados passam a refletir o chunk, que a réplica tem.
+     * Converte uma reserva confirmada por ACK em espaço usado. Se a reserva já
+     * tiver sido libertada por timeout (ACK atrasado), o valor é limitado a zero.
      */
     public synchronized boolean confirmarReserva(String id, long tamanho) {
         Replica r = replicas.get(id);

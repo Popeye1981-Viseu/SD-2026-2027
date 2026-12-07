@@ -20,8 +20,7 @@ import static org.junit.jupiter.api.Assertions.*;
 /**
  * Integração líder + hub + réplicas **sem rede**: as ligações usam o canal de
  * teste do hub, mas percorrem o caminho completo OLA/PROVA/SUB → STORE →
- * ACK → catálogo. É o que garante que as peças do E2-03 se ligam umas às
- * outras, e não apenas que cada uma passa isolada.
+ * ACK → catálogo.
  */
 class LeaderBotHubIntegracaoTest {
 
@@ -99,9 +98,10 @@ class LeaderBotHubIntegracaoTest {
             assertEquals(PubSubHub.Fase.AUTENTICADA, l.fase(), "réplica " + id);
             hub.processar(l, new Wire.Sub(Wire.topicReplica(id)).encode());
             hub.processar(l, new Wire.Sub(Wire.TOPICO_CTL).encode());
-            // O HB chega pelo mesmo caminho das réplicas reais.
+            // O HB chega pelo mesmo caminho das réplicas reais (5 campos: id, usados,
+            // quota, versaoManifesto).
             hub.processar(l, "PUB;" + Wire.TOPICO_LIDER + ";"
-                    + new Wire.Hb(id, 0, 10_000_000).encode());
+                    + new Wire.Hb(id, 0, 10_000_000, 1).encode());
             assertEquals(10_000_000, registry.info(id).quota());
             canais.put(id, canal);
             ligacoes.put(id, l);
