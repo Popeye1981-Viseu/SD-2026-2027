@@ -41,11 +41,12 @@ import java.util.regex.Pattern;
  *                      presente em registos.log.
  *   6. Integridade   — eventos INTEGRIDADE e POSSE_FALHOU, por réplica.
  *
- * `falhas.txt` tem linhas `<replica>;<instante>`; o instante pode ser ISO-8601,
- * segundos ou milissegundos desde a época.
+ * Uma pasta de réplica pode conter VÁRIAS réplicas (`dados-A/`, `dados-B/`, …): é o que
+ * acontece quando todas são arrancadas a partir da pasta do projeto. Cada `dados-<id>`
+ * é tratado como uma réplica independente.
  *
  * Código de saída: 0 se não houver registos duráveis perdidos nem texto em claro;
- * 1 caso contrário (útil para o ensaio final).
+ * 1 caso contrário.
  */
 public final class ArquivoCheck {
 
@@ -73,7 +74,7 @@ public final class ArquivoCheck {
     private record EntradaCatalogo(String chunkId, long lsnDe, long lsnAte, long tamanho,
                                    Set<String> replicas, String estado) {}
 
-    private record Replica(String id, Path pasta, Path dados, Path eventos,
+    private record Replica(String id, Path dados, Path eventos,
                            List<String> chunks, long usados, Long quota) {}
 
     private record Falha(String replica, Instant instante) {}
@@ -109,9 +110,10 @@ public final class ArquivoCheck {
 
             Map<String, Replica> replicas = new HashMap<>();
             for (int i = 1; i < ate; i++) {
-                Replica rep = carregarReplica(Path.of(args[i]));
-                if (replicas.put(rep.id(), rep) != null) {
-                    throw new IOException("réplica duplicada na linha de comando: " + rep.id());
+                for (Replica rep : carregarReplicas(Path.of(args[i]))) {
+                    if (replicas.put(rep.id(), rep) != null) {
+                        throw new IOException("réplica duplicada na linha de comando: " + rep.id());
+                    }
                 }
             }
 
@@ -154,7 +156,7 @@ public final class ArquivoCheck {
     private static void uso() {
         System.err.println("Uso: ArquivoCheck <pastaLider> <pastaReplica>... [falhas.txt]");
         System.err.println("  <pastaLider>    pasta com catalogo.txt/registos.log (ou a que contém dados-lider)");
-        System.err.println("  <pastaReplica>  pasta de trabalho da réplica (com dados-<id>/ e eventos-<id>.txt)");
+        System.err.println("  <pastaReplica>  pasta com dados-<id>/ e eventos-<id>.txt (pode conter várias réplicas)");
         System.err.println("  falhas.txt      linhas <replica>;<instante> para a secção 4");
         System.err.println("  -Dtpf.r=<n>     fator de replicação a considerar (por omissão 3)");
     }
@@ -185,8 +187,7 @@ public final class ArquivoCheck {
             maxLog = Math.max(maxLog, l.lsn());
         }
 
-        // A "execução de referência" é reconstruída a partir de todas as marcas de LSN:
-        // REGISTO em eventos-lider.txt, intervalos do catálogo e o próprio log.
+        // A "execução de referência" é reconstruída a partir de todas as marcas de LSN.
         long maxEventos = 0;
         for (Evento e : c.eventosLider()) {
             if (!"REGISTO".equals(e.tipo())) continue;
@@ -230,7 +231,10 @@ public final class ArquivoCheck {
 
             Selado contem = null;
             for (Selado s : selados) {
-                if (lsn >= s.de() && lsn <= s.ate()) { contem = s; break; }
+                if (lsn >= s.de() && lsn <= s.ate()) {
+                    contem = s;
+                    break;
+                }
             }
             if (contem == null) nuncaSelados.add(lsn);
             else if (!duraveis.contains(contem.chunkId())) semDuravel.add(lsn);
@@ -440,8 +444,7 @@ public final class ArquivoCheck {
                 continue;
             }
 
-            // A janela da falha termina quando a réplica regressa (MORTA -> VIVA),
-            // ou no fim do diário se nunca regressou.
+            // A janela da falha termina quando a réplica regressa (MORTA -> VIVA).
             Instant regresso = null;
             for (Evento e : c.eventosLider()) {
                 if (!"ESTADO".equals(e.tipo())) continue;
@@ -510,7 +513,7 @@ public final class ArquivoCheck {
 
         for (Replica r : c.replicas().values().stream()
                 .sorted(Comparator.comparing(Replica::id)).toList()) {
-            for (Path f : listarFicheiros(r.pasta())) {
+            for (Path f : ficheirosDaReplica(r)) {
                 long encontradas = procurar(f, gramas, out);
                 if (encontradas > 0) {
                     ocorrencias += encontradas;
@@ -531,6 +534,13 @@ public final class ArquivoCheck {
             out.println("   (informativo) ocorrências em selados/ do líder: " + noLider);
         }
         return ocorrencias;
+    }
+
+    /** Ficheiros de UMA réplica: dados-<id>/ e o seu diário de eventos. */
+    private static List<Path> ficheirosDaReplica(Replica r) {
+        List<Path> out = new ArrayList<>(listarFicheiros(r.dados()));
+        if (Files.isRegularFile(r.eventos())) out.add(r.eventos());
+        return out;
     }
 
     /** Conta janelas de {@link #JANELA} caracteres do ficheiro que existem no log. */
@@ -636,29 +646,37 @@ public final class ArquivoCheck {
                 + " (nem em dados-lider/ lá dentro)");
     }
 
-    private static Replica carregarReplica(Path pasta) throws IOException {
+    /**
+     * Uma pasta pode conter VÁRIAS réplicas (`dados-A/`, `dados-B/`, …) — é o que
+     * acontece quando todas correm a partir da pasta do projeto.
+     */
+    private static List<Replica> carregarReplicas(Path pasta) throws IOException {
         if (!Files.isDirectory(pasta)) {
             throw new IOException("pasta de réplica inexistente: " + pasta.toAbsolutePath());
         }
 
-        String id = null;
-        Path dados = null;
+        List<Path> pastasDados = new ArrayList<>();
         try (var s = Files.list(pasta)) {
             for (Path p : (Iterable<Path>) s::iterator) {
-                if (!Files.isDirectory(p)) continue;
-                String nome = p.getFileName().toString();
-                if (!nome.startsWith("dados-")) continue;
-                if (dados != null) {
-                    throw new IOException("mais de uma pasta dados-<id> em " + pasta.toAbsolutePath());
+                if (Files.isDirectory(p) && p.getFileName().toString().startsWith("dados-")) {
+                    pastasDados.add(p);
                 }
-                dados = p;
-                id = nome.substring("dados-".length());
             }
         }
-        if (dados == null || id == null || id.isEmpty()) {
+        if (pastasDados.isEmpty()) {
             throw new IOException("nenhuma pasta dados-<id> em " + pasta.toAbsolutePath());
         }
+        pastasDados.sort(Comparator.comparing(Path::toString));
 
+        List<Replica> out = new ArrayList<>();
+        for (Path dados : pastasDados) {
+            String id = dados.getFileName().toString().substring("dados-".length());
+            out.add(carregarReplica(pasta, id, dados));
+        }
+        return out;
+    }
+
+    private static Replica carregarReplica(Path pasta, String id, Path dados) throws IOException {
         Path eventos = pasta.resolve("eventos-" + id + ".txt");
 
         List<String> chunks = new ArrayList<>();
@@ -676,11 +694,11 @@ public final class ArquivoCheck {
         }
         chunks.sort(String::compareTo);
 
-        return new Replica(id, pasta, dados, eventos, List.copyOf(chunks), usados,
+        return new Replica(id, dados, eventos, List.copyOf(chunks), usados,
                 quotaDoArranque(eventos));
     }
 
-    /** A quota só existe nos eventos da réplica: `ARRANQUE ... quota=<n>`. */
+    /** A quota só existe nos eventos da réplica: `ARRANQUE … quota=<n>`. */
     private static Long quotaDoArranque(Path eventos) {
         if (!Files.isRegularFile(eventos)) return null;
         try {
