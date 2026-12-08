@@ -5,3 +5,7 @@
 ./execucao/
 
 ./ensaio/
+
+./ferramentas/
+
+./correr-ensaio.sh
