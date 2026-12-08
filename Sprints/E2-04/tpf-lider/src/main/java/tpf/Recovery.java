@@ -6,8 +6,10 @@ import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Base64;
 import java.util.Comparator;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.function.BiConsumer;
@@ -19,13 +21,19 @@ import java.util.function.BiConsumer;
  * O hash é verificado antes de decifrar, tanto nos chunks (ChunkCrypto.abrir)
  * como nos manifestos (Manifestos.abrir).
  *
- * A verificação é feita POR CÓPIA, dentro do ciclo de candidatas: uma réplica que
- * devolva bytes adulterados gera INTEGRIDADE e passa-se à seguinte; uma que não
- * responda gera Falha e passa-se à seguinte SEM INTEGRIDADE.
+ * A verificação é feita POR CÓPIA: uma réplica que devolva bytes adulterados gera
+ * INTEGRIDADE e passa-se à seguinte; uma que não responda gera Falha e passa-se à
+ * seguinte SEM INTEGRIDADE.
  *
  * Os pedidos difundidos em tpf-ctl (MANIFESTO? e INVENTARIO?) são REPUBLICADOS
  * durante a janela de espera: no arranque do líder nenhuma réplica está ainda
  * subscrita, porque a subscrição acontece depois da autenticação.
+ *
+ * Chunks POSTERIORES ao manifesto: um chunk anunciado por inventário e ausente do
+ * manifesto é mais recente do que ele (a publicação é periódica), não é lixo.
+ * Durante a recuperação é obtido, decifrado para se lhe conhecer o intervalo de
+ * LSN e ACRESCENTADO ao catálogo. Nunca é apagado: apagar aqui destruiria
+ * exatamente o que se pretende recuperar.
  */
 public final class Recovery {
 
@@ -100,18 +108,21 @@ public final class Recovery {
 
     /**
      * Chamado pelo LeaderBot quando chega um INVENTARIO durante a recuperação total.
-     *
-     * Só retém os que ecoam o pedido emitido pela recuperação: os espontâneos
-     * (pedido esp-…) das réplicas que se vão ligando são descartados, para não
-     * apagarem o que ainda não está no catálogo reconstruído.
+     * Só retém os que ecoam o pedido emitido; os espontâneos (esp-…) são registados
+     * e descartados, para não interferirem com o catálogo em reconstrução.
      */
     public void onInventario(Wire.Inventario inv) {
         if (inv == null) return;
+
         String esperado = pedidoInventario;
-        if (!aRecolherInventario || esperado == null) return;   // fora da janela: ignora em silêncio
+
+        if (!aRecolherInventario || esperado == null) {
+            eventos.registar("INVENTARIO", inv.replica() + " ignorado: fora da janela de "
+                    + "correlacao (pedido " + inv.pedido() + ")");
+            return;
+        }
 
         if (!inv.pedido().equals(esperado)) {
-            // Espontâneo (esp-…) ou de outro pedido: NÃO entra no catálogo.
             eventos.registar("INVENTARIO", inv.replica() + " descartado: pedido "
                     + inv.pedido() + " != " + esperado);
             return;
@@ -161,10 +172,7 @@ public final class Recovery {
     // ------------------------------------------------------------------
 
     public Resumo recuperarTudo() throws IOException {
-        // 1. Recolher manifestos.
-        //    O MANIFESTO? é republicado durante a janela: quando o líder abre o hub
-        //    nenhuma réplica está ainda subscrita em tpf-ctl (a subscrição acontece
-        //    depois da autenticação), pelo que uma única difusão não alcançaria ninguém.
+        // 1. Recolher manifestos, republicando o pedido durante toda a janela.
         synchronized (manifestosRecebidos) { manifestosRecebidos.clear(); }
         aRecolher = true;
 
@@ -194,8 +202,7 @@ public final class Recovery {
         List<Wire.Manifesto> recebidos;
         synchronized (manifestosRecebidos) { recebidos = new ArrayList<>(manifestosRecebidos); }
 
-        // 2. Escolher a versão mais alta que AUTENTICA (as antigas autenticam: são só velhas).
-        //    A Falha 5 desliga a ordenação: aceita o primeiro manifesto que autentique.
+        // 2. Escolher a versão mais alta que AUTENTICA. A Falha 5 desliga a ordenação.
         if (!Falhas.ativa(5)) {
             recebidos.sort(Comparator.comparingInt(Wire.Manifesto::versao).reversed());
         }
@@ -220,9 +227,7 @@ public final class Recovery {
 
         catalogo.substituirPor(recuperado);
 
-        // 3. Inventários: incorporar alterações posteriores à versão do manifesto.
-        //    Republicado durante a janela, como o MANIFESTO?; a correlação é feita
-        //    pelo campo <pedido>, para não confundir com os inventários espontâneos.
+        // 3. Inventários: correlacionados pelo <pedido>, republicados durante a janela.
         pedidoInventario = "i-" + System.nanoTime();
         synchronized (inventariosRecebidos) { inventariosRecebidos.clear(); }
         aRecolherInventario = true;
@@ -246,15 +251,44 @@ public final class Recovery {
             recebidosInventario = List.copyOf(inventariosRecebidos);
         }
 
+        List<Falha> falhas = new ArrayList<>();
+
+        // 3a. Chunks que o manifesto não conhece: são POSTERIORES a ele. Obtêm-se,
+        //     decifram-se para se lhes conhecer o intervalo de LSN e acrescentam-se
+        //     ao catálogo — nunca se apagam durante a recuperação.
+        Map<String, Set<String>> anunciantes = new LinkedHashMap<>();
         for (Wire.Inventario inv : recebidosInventario) {
-            if (aplicarInventario != null) {
-                aplicarInventario.accept(inv.replica(), inv.chunkIds());
+            for (String id : inv.chunkIds()) {
+                anunciantes.computeIfAbsent(id, k -> new LinkedHashSet<>()).add(inv.replica());
+            }
+        }
+        for (Map.Entry<String, Set<String>> e : anunciantes.entrySet()) {
+            if (catalogo.conhece(e.getKey())) continue;
+            incorporarDesconhecido(e.getKey(), e.getValue(), falhas);
+        }
+
+        // 3b. Aplicar os inventários (agora só há cópias de chunks conhecidos).
+        for (Wire.Inventario inv : recebidosInventario) {
+            // Regra: ao callback só se entregam os chunkId que JÁ estão no catálogo.
+            // O onInventario do reconciliador apaga os desconhecidos; um chunk que
+            // não foi possível incorporar (FETCH falhou, hash/GCM inválido) não pode
+            // ser transformado em lixo. Fica na réplica e é registado como falha.
+            List<String> conhecidos = new ArrayList<>();
+            for (String id : inv.chunkIds()) {
+                if (catalogo.conhece(id)) {
+                    conhecidos.add(id);
+                } else {
+                    falhas.add(new Falha(id, inv.replica(),
+                            "não incorporado; mantido na réplica (sem DELETE)"));
+                    eventos.registar("ERRO", "chunk " + id + " anunciado por "
+                            + inv.replica() + " não foi incorporado; mantido na réplica");
+                }
             }
 
-            // Verificação do EFEITO, não da chamada: quantas das cópias anunciadas
-            // ficaram de facto registadas no catálogo. Se o callback tiver falhado
-            // numa escrita, o Catalog reverteu a alteração e o ERRO correspondente
-            // está no diário — logo o rácio abaixo vem mais baixo.
+            if (aplicarInventario != null && !conhecidos.isEmpty()) {
+                aplicarInventario.accept(inv.replica(), conhecidos);
+            }
+
             int confirmadas = 0;
             for (String id : inv.chunkIds()) {
                 if (catalogo.copias(id).contains(inv.replica())) confirmadas++;
@@ -263,11 +297,10 @@ public final class Recovery {
                     + "/" + inv.chunkIds().size() + " cópias confirmadas no catálogo");
         }
         eventos.registar("INVENTARIO", recebidosInventario.size() + " inventários aplicados ("
-                + difusoesInventario + " difusões)");
+                + difusoesInventario + " difusões, " + anunciantes.size() + " chunks anunciados)");
 
-        // 4. Obter todos os chunks e reconstruir o log
+        // 4. Obter todos os chunks do catálogo e reconstruir o log
         List<Registo> registos = new ArrayList<>();
-        List<Falha> falhas = new ArrayList<>();
         for (Catalog.EntradaCatalogo e : catalogo.entradas()) {
             byte[] claro = pedirChunk(e.chunkId(), null, falhas);
             if (claro == null) {
@@ -294,6 +327,71 @@ public final class Recovery {
         return new Resumo(lsnDe, lsnAte, registos.size(), versao, catalogo.total(), List.copyOf(falhas));
     }
 
+    /**
+     * Um chunk anunciado por inventário e ausente do manifesto é POSTERIOR ao
+     * manifesto (a publicação é periódica), não lixo. Obtém-no de uma das réplicas
+     * que o anunciam, decifra-o para conhecer o intervalo de LSN e acrescenta-o ao
+     * catálogo como DURAVEL.
+     *
+     * Nunca apaga: durante a recuperação, apagar um desconhecido destrói
+     * precisamente os dados que se pretendem recuperar.
+     *
+     * Sobreposição de intervalos com entradas já conhecidas é recusada: indicaria
+     * dois arquivos diferentes misturados, e não um chunk posterior.
+     */
+    private void incorporarDesconhecido(String chunkId, Set<String> replicas, List<Falha> falhas) {
+        Cifrado par = null;
+        for (String r : replicas) {
+            par = pedirCifradoDe(r, chunkId, falhas);
+            if (par != null) break;
+        }
+        if (par == null) {
+            falhas.add(new Falha(chunkId, String.join(",", replicas), "anunciado mas não obtido"));
+            return;
+        }
+
+        try {
+            String[] h = new String(par.hdr(), StandardCharsets.UTF_8).trim().split(";", -1);
+            if (h.length != 3) {
+                falhas.add(new Falha(chunkId, par.replica(), "cabeçalho inválido"));
+                return;
+            }
+
+            ChunkCrypto.Metadados meta = new ChunkCrypto.Metadados(
+                    Integer.parseInt(h[0].trim()),
+                    Base64.getDecoder().decode(h[1].trim()),
+                    Base64.getDecoder().decode(h[2].trim()));
+
+            byte[] claro = ChunkCrypto.abrir(chaveMestra, chunkId, meta, par.bin());
+            List<Registo> registos = Chunk.lerInverso(claro);
+            if (registos.isEmpty()) {
+                falhas.add(new Falha(chunkId, par.replica(), "chunk sem registos"));
+                return;
+            }
+
+            long de = registos.get(0).lsn();
+            long ate = registos.get(registos.size() - 1).lsn();
+
+            for (Catalog.EntradaCatalogo e : catalogo.entradas()) {
+                if (de <= e.lsnAte() && ate >= e.lsnDe()) {
+                    eventos.registar("ERRO", "chunk posterior " + chunkId + " (lsn " + de + "-"
+                            + ate + ") sobrepõe-se a " + e.chunkId() + " (lsn " + e.lsnDe()
+                            + "-" + e.lsnAte() + "); ignorado");
+                    return;
+                }
+            }
+
+            catalogo.adicionar(chunkId, de, ate, par.bin().length, replicas,
+                    Catalog.Estado.DURAVEL);
+            eventos.registar("RECUPERADO-POSTERIOR", chunkId + " lsn=" + de + "-" + ate
+                    + " replicas=" + String.join(",", replicas));
+
+        } catch (ChunkCrypto.CifraException | Chunk.CorrupcaoException
+                 | IOException | IllegalArgumentException e) {
+            falhas.add(new Falha(chunkId, par.replica(), "ilegível: " + e.getMessage()));
+        }
+    }
+
     // ------------------------------------------------------------------
     // Pedido de um chunk a partir das réplicas
     // ------------------------------------------------------------------
@@ -303,37 +401,37 @@ public final class Recovery {
         return pedirChunk(chunkId, null, new ArrayList<>());
     }
 
-    /**
-     * Par cifrado+hdr de uma cópia VERIFICADA, para a reparação reenviar sem
-     * decifrar. Percorre as cópias por ordem de resposta e valida o hash do texto
-     * cifrado antes de a aceitar; uma cópia inválida regista INTEGRIDADE e
-     * passa-se à seguinte. Devolve null se nenhuma servir.
-     */
+    /** Par cifrado+hdr de uma cópia VERIFICADA, para a reparação reenviar sem decifrar. */
     public Cifrado pedirCifrado(String chunkId) {
         List<Falha> falhas = new ArrayList<>();
-
         for (String id : candidatos(chunkId)) {
-            Wire.Data d = pedirDataDe(id, chunkId, falhas);
-            if (d == null) continue;
-
-            byte[] cifrado;
-            try {
-                cifrado = Base64.getDecoder().decode(d.dadosB64());
-            } catch (IllegalArgumentException e) {
-                eventos.registar("INTEGRIDADE", chunkId + ";" + id);
-                continue;
-            }
-
-            if (!ChunkCrypto.sha256Hex(cifrado).equalsIgnoreCase(chunkId)) {
-                eventos.registar("INTEGRIDADE", chunkId + ";" + id);
-                continue;                                  // hash não confere: próxima cópia
-            }
-
-            byte[] hdr = (d.versaoChave() + ";" + d.saltB64() + ";" + d.nonceB64() + "\n")
-                    .getBytes(StandardCharsets.UTF_8);
-            return new Cifrado(cifrado, hdr, id);
+            Cifrado c = pedirCifradoDe(id, chunkId, falhas);
+            if (c != null) return c;
         }
         return null;
+    }
+
+    /** Como acima, mas dirigido a UMA réplica específica (usado para chunks posteriores). */
+    private Cifrado pedirCifradoDe(String replica, String chunkId, List<Falha> falhas) {
+        Wire.Data d = pedirDataDe(replica, chunkId, falhas);
+        if (d == null) return null;
+
+        byte[] cifrado;
+        try {
+            cifrado = Base64.getDecoder().decode(d.dadosB64());
+        } catch (IllegalArgumentException e) {
+            eventos.registar("INTEGRIDADE", chunkId + ";" + replica);
+            return null;
+        }
+
+        if (!ChunkCrypto.sha256Hex(cifrado).equalsIgnoreCase(chunkId)) {
+            eventos.registar("INTEGRIDADE", chunkId + ";" + replica);
+            return null;
+        }
+
+        byte[] hdr = (d.versaoChave() + ";" + d.saltB64() + ";" + d.nonceB64() + "\n")
+                .getBytes(StandardCharsets.UTF_8);
+        return new Cifrado(cifrado, hdr, replica);
     }
 
     /** Cópias do chunk em réplicas não mortas, por recência de heartbeat. */

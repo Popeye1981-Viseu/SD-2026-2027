@@ -641,8 +641,13 @@ prático é ~30 000 chunks.
 
 ### 10.7. Eventos novos
 
-`SUBREPLICADO`, `REPARACAO`, `EXCESSO`, `REMOVIDO`, `POSSE_FALHOU`, `REGRESSO`,
-`MANIFESTO <versao>`, `MANIFESTO-ACEITE`, `RECUPERADO`, `INTEGRIDADE`, `CONFIG`.
+`SUBREPLICADO`, `REPARACAO`, `EXCESSO`, `DELETE` (ordem de apagar entregue), `REMOVIDO`
+(remoção confirmada por inventário), `POSSE_FALHOU`, `REGRESSO`, `MANIFESTO <versao>`,
+`MANIFESTO-ACEITE`, `RECUPERADO`, `RECUPERADO-POSTERIOR`, `INTEGRIDADE`, `CONFIG`.
+
+`DELETE` e `REMOVIDO` são deliberadamente distintos: o protocolo não tem `ACK` de `DELETE`,
+logo o envio da ordem não prova que a réplica apagou. `REMOVIDO` só é emitido quando um
+inventário posterior dessa réplica deixa de anunciar o chunk.
 
 ## 11. Recuperação
 
@@ -670,19 +675,35 @@ Corre no arranque quando `master.key` existe mas **`catalogo.txt` não** (e `rep
 existe). Tem de correr **com o hub já à escuta** (é por ele que chegam os manifestos) e
 **antes** da ligação ao Discord:
 
-1. `MANIFESTO?` em `tpf-ctl` e recolha das respostas durante `ESPERA_MANIFESTO_MS`.
+1. `MANIFESTO?` em `tpf-ctl`, **republicado a cada segundo** durante `ESPERA_MANIFESTO_MS`.
+   Uma única difusão não serviria: no arranque do líder nenhuma réplica está ainda subscrita
+   em `tpf-ctl`, porque a subscrição acontece depois da autenticação.
 2. Abrir cada manifesto com a `master.key` e **aceitar a versão mais alta que autentica**;
    ignorar as restantes — as antigas (autênticas mas velhas), as adulteradas e as forjadas.
    Este é o ponto que a **Falha 5** desliga: aceitar o primeiro manifesto recebido faz com
    que uma réplica com v1 faça "regredir" o arquivo recuperado.
 3. `Catalog.deManifesto` e `catalogo.substituirPor(...)`.
-4. `INVENTARIO?` em `tpf-ctl` e `onInventario` por cada resposta, para incorporar as
-   alterações posteriores à versão do manifesto.
-5. `FETCH` de **todos** os chunks do catálogo, com hash verificado antes de decifrar.
-6. `LogRegistos.reescrever(...)` (valida a sequência `1..N` **antes** de tocar no ficheiro,
+4. `INVENTARIO?` em `tpf-ctl`, também republicado, com as respostas **correlacionadas pelo
+   campo `<pedido>`**: as espontâneas (`esp-…`) são registadas como `ignorado`/`descartado` e
+   não tocam no catálogo; as que ecoam o pedido são retidas e aplicadas.
+5. **Chunks posteriores ao manifesto.** Um `chunkId` anunciado por inventário e ausente do
+   manifesto aceite é **posterior** a ele — a publicação do manifesto é periódica
+   (`MANIFESTO_MS`), pelo que o mapa está sempre atrasado. Em vez de o tratar como
+   desconhecido (o que o faria apagar), o líder obtém-no por `FETCH` a uma das réplicas que o
+   anunciam, decifra-o para lhe conhecer o intervalo de LSN e **acrescenta-o ao catálogo** como
+   `DURAVEL`, registando `RECUPERADO-POSTERIOR;<chunkId>;lsn=<a>-<b>;replicas=<…>`.
+   Sobreposições de intervalo com entradas já conhecidas são recusadas.
+   **Durante a recuperação o inventário nunca apaga**: a remoção de desconhecidos (`DELETE`)
+   só se aplica em regime normal, com o catálogo completo e estável.
+6. `FETCH` de **todos** os chunks do catálogo (incluindo os do passo 5), com hash verificado
+   antes de decifrar.
+7. `LogRegistos.reescrever(...)` (valida a sequência `1..N` **antes** de tocar no ficheiro,
    trunca, escreve tudo e faz `fsync`) e `catalogo.gravarAtomico()`. A numeração retoma no
    LSN seguinte ao último recuperado.
-7. Evento `RECUPERADO;<lsnDe>;<lsnAte>;<nRegistos>` e `Manifestos.fixarMinimo(versao + 1)`.
+8. Evento `RECUPERADO;<lsnDe>;<lsnAte>;<nRegistos>` e `Manifestos.fixarMinimo(versao + 1)`.
+
+A recuperação total reconstrói `registos.log` e `catalogo.txt`, mas **não** repovoa `selados/`:
+os chunks ficam nas réplicas e as reparações seguintes usam `FETCH`.
 
 ### 11.3. Janela de durabilidade
 
@@ -693,10 +714,19 @@ existem em nenhuma réplica e perdem-se. A janela é
 SELAGEM_MS + ACK_TIMEOUT_MS ≈ 5000 + 4000 = 9 s
 ```
 
-É a janela entre "o registo entra no chunk" e "o chunk tem quórum de `ACK`". O README
-quantifica-a e o `ArquivoCheck` verifica-a: os registos perdidos têm de cair todos em *nunca
-selados* ou *selados sem `DURAVEL`*, com **zero** na coluna dos duráveis. Medição do ensaio
-11(e): <preencher após a execução>.
+É a janela entre "o registo entra no chunk" e "o chunk tem quórum de `ACK`". O `ArquivoCheck`
+verifica-a: os registos perdidos têm de cair todos em *nunca selados* ou *selados sem
+`DURAVEL`*, com **zero** na coluna dos duráveis.
+
+Medição do ensaio 11(e), com falha `kill -9` durante `/rajada 300 100`: último LSN durável
+antes da falha <n>, recuperados <m>, **perdidos <n−m>**, e o intervalo perdido contido no
+chunk aberto indicado no diário da sessão anterior.
+
+O primeiro ensaio desta bateria expôs um defeito que valeu a pena corrigir: a perda medida foi
+de 70 registos, dos quais apenas ~20 correspondiam à janela; os outros ~50 eram de um chunk
+**já `DURAVEL`** que a recuperação apagou, por o manifesto aceite ser anterior a ele e o
+inventário o ter classificado como "desconhecido". A correção é o passo 5 de §11.2: chunks
+posteriores ao manifesto são incorporados, nunca apagados.
 
 ### 11.4. Versão do manifesto depois da recuperação
 
@@ -938,8 +968,14 @@ cd tpf-replica && mvn -q test
 1. **Porque é o catálogo, e não as réplicas, que torna os dados recuperáveis?** As réplicas
    guardam blobs cifrados endereçados por hash: sem o catálogo não há LSN, não há ordem, não
    há intervalos e não existe a noção de "registos 1..N". Perder o catálogo e manter os
-   chunks é ficar com as páginas de um livro baralhadas e ilegíveis. O catálogo é o que
-   permite pedir os chunks que cobrem 1–90 e voltar a montar a sequência.
+   chunks é ficar com as páginas de um livro baralhadas e ilegíveis. Mas o inverso também é
+   verdadeiro, e foi observado no ensaio: o catálogo reconstruído é um **mapa atrasado** e, se
+   for tratado como fronteira do tempo, a recuperação destrói dados válidos — foi o que
+   aconteceu quando um chunk `DURAVEL` posterior ao manifesto foi apagado como
+   "desconhecido". A regra é, por isso, **confiar no mapa para reconstruir e desconfiar dele
+   para apagar**: o que as réplicas anunciam e o manifesto não descreve é posterior a ele e
+   tem de ser incorporado. A recuperabilidade vem do catálogo **mais** do inventário das
+   réplicas; um sem o outro perde dados.
 2. **c1 quando A regressa em t = 62 s com o manifesto v1.** O líder já publicou v2/v3. A
    réplica **rejeita** v1 (só aceita versões superiores) e, na recuperação total, v1 é
    **ignorado** por não ser a versão mais alta que autentica. O `INVENTARIO` de A revela que
@@ -977,9 +1013,11 @@ cd tpf-replica && mvn -q test
    de dezenas de chunks, seguida de `DELETE` do excesso quando ela voltasse — I/O inútil e
    risco de oscilação.
 8. **Quantos registos se perderam no 11(e)?** Os que estavam no chunk aberto ou selados à
-   espera de `ACK`: a janela é `SELAGEM_MS + ACK_TIMEOUT_MS` ≈ 9 s. O `ArquivoCheck`
-   confirma-o ao classificá-los todos como *nunca selados* ou *selados sem `DURAVEL`*, com
-   zero na coluna dos duráveis. Medição: <preencher>.
+   espera de `ACK`: a janela é `SELAGEM_MS + ACK_TIMEOUT_MS` ≈ 9 s. O `ArquivoCheck` confirma-o
+   ao classificá-los todos como *nunca selados* ou *selados sem `DURAVEL`*, com zero na coluna
+   dos duráveis — e é essa a diferença face ao defeito descrito em §11.3, em que os registos
+   perdidos estavam num chunk durável e foram apagados pela própria recuperação. Medição:
+   <preencher com o ensaio após a correção>.
 9. **Porque é que os desafios de posse são pré-calculados e não podem ser reutilizados?**
    Porque o líder precisa do valor **esperado** para comparar, e só o pode calcular com os
    bytes do chunk: pré-calculá-los na selagem evita obter e decifrar o chunk em cada ronda.
@@ -1007,6 +1045,14 @@ cd tpf-replica && mvn -q test
   que está em disco; a deteção é do líder e a reposição é do reconciliador.
 - **A janela de durabilidade existe.** Entre 0 e ~9 s de registos podem perder-se numa falha
   total do líder; é o preço de não ter um protocolo de consenso.
+- **O manifesto é um mapa atrasado, não uma fronteira do tempo.** Entre duas publicações
+  (`MANIFESTO_MS = 30 s`, ou a ronda seguinte do reconciliador) podem existir chunks duráveis
+  nas réplicas que o manifesto ainda não descreve. A recuperação total tem de os **incorporar**
+  a partir do inventário, nunca apagá-los: tratá-los como "desconhecidos" destrói dados
+  válidos. Este defeito existiu e foi corrigido; a sua manifestação mediu-se no ensaio 11(e).
+- **A remoção de chunks desconhecidos é oportunista** em regime normal: depende de o `DELETE`
+  alcançar a réplica. Uma cópia órfã que sobreviva permanece até à próxima ligação dessa réplica
+  e é visível no `ArquivoCheck` §2 como `sobra=`.
 - **Subreplicação residual.** Com menos réplicas do que R (ou todas cheias), o chunk fica
   subreplicado e `SELADO`; o `/estado` mostra-o e o reconciliador tenta em cada ronda.
 - **O manifesto tem limite de tamanho** (4 MiB por trama); acima de ~30 000 chunks é preciso
